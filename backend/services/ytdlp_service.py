@@ -10,6 +10,7 @@ import json
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any, Callable
 
@@ -25,14 +26,14 @@ class YtDlpUnavailableError(RuntimeError):
 
 
 def _ytdlp_cmd_prefix() -> list[str]:
-    if shutil.which("yt-dlp"):
-        return ["yt-dlp"]
     try:
         import yt_dlp  # noqa: F401
 
-        return ["python", "-m", "yt_dlp"]
+        return [sys.executable, "-m", "yt_dlp"]
     except ImportError:
         pass
+    if shutil.which("yt-dlp"):
+        return ["yt-dlp"]
     raise YtDlpUnavailableError(
         "yt-dlp is not installed. Run 'pip install yt-dlp' in your local backend environment."
     )
@@ -71,7 +72,16 @@ def inspect_youtube_video(raw_url: str) -> dict[str, Any]:
         "20",
         canonical_url,
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, shell=False)
+    proc = subprocess.run(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+        shell=False,
+    )
     if proc.returncode != 0:
         raise RuntimeError(_friendly_error(proc.stderr))
 
@@ -117,6 +127,11 @@ def download_youtube_video(
         "--no-playlist",
         "--newline",
         "--no-warnings",
+        "--ignore-config",
+        "--socket-timeout",
+        "30",
+        "--concurrent-fragments",
+        "4",
         "--format",
         "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080][ext=mp4]/best[height<=1080]/best",
         "--merge-output-format",
@@ -124,7 +139,7 @@ def download_youtube_video(
         "--retries",
         "3",
         "--fragment-retries",
-        "3",
+        "5",
         "--output",
         output_template,
         canonical_url,
@@ -132,14 +147,18 @@ def download_youtube_video(
 
     proc = subprocess.Popen(
         cmd,
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         bufsize=1,
         shell=False,
     )
 
     recent_lines: list[str] = []
+    last_pct = 0.0
     try:
         assert proc.stdout is not None
         for line in proc.stdout:
@@ -158,9 +177,16 @@ def download_youtube_video(
                     recent_lines.pop(0)
 
             match = PROGRESS_RE.search(clean)
-            if match and on_progress:
-                pct = max(0.0, min(100.0, float(match.group(1))))
-                on_progress(pct, clean[:120])
+            if match:
+                last_pct = max(0.0, min(100.0, float(match.group(1))))
+                if on_progress:
+                    on_progress(last_pct, clean[:120])
+            elif clean and on_progress and (
+                clean.startswith("[Merger]")
+                or clean.startswith("[download] Destination:")
+                or clean.startswith("[youtube]")
+            ):
+                on_progress(last_pct, clean[:120])
 
         proc.wait()
     finally:

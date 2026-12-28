@@ -49,7 +49,10 @@ if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) {
 # 6. Install Node frontend dependencies if npm exists
 if (Get-Command npm -ErrorAction SilentlyContinue) {
     Write-Host "Installing React frontend dependencies..." -ForegroundColor Yellow
-    npm install
+    npm install --include=dev --legacy-peer-deps
+    if ($LASTEXITCODE -ne 0) {
+        Write-Error "npm install failed (exit code $LASTEXITCODE). Check the error above and re-run."
+    }
 }
 
 Write-Host ""
