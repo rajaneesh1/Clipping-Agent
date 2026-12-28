@@ -1,0 +1,24 @@
+{
+  "videos": [],
+  "jobs": [],
+  "clips": [],
+  "schedules": [],
+  "settings": {
+    "chunk_minutes": 15,
+    "hardware_mode": "nvidia_cuda",
+    "default_clip_duration": 30,
+    "max_clips_per_video": 15,
+    "content_style": "talking_head",
+    "ollama_base_url": "http://127.0.0.1:11434",
+    "ollama_model": "llama3.2:3b",
+    "whisper_model": "small",
+    "whisper_compute_type": "int8_float16",
+    "whisper_language": "hinglish",
+    "publishing_mode": "review",
+    "require_first_upload_approval": true,
+    "auto_subtitles": true,
+    "auto_zoom_effects": true,
+    "render_layout": "smart_crop",
+    "ffmpeg_threads": 0
+  }
+}

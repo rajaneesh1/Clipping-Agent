@@ -1,0 +1,6 @@
+{
+  "name": "ClipAgent AI",
+  "description": "Free, locally hosted AI video clipping workbench built with FastAPI, React, FFmpeg, yt-dlp, faster-whisper, Ollama, and SQLite.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
