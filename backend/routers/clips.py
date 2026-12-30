@@ -13,6 +13,7 @@ from ..config import settings
 from ..database import (
     create_job,
     delete_clip,
+    delete_clips_bulk,
     get_clip,
     get_video,
     list_clips,
@@ -72,7 +73,7 @@ def get_clips(
     duration: int | None = Query(default=None),
     min_score: float = Query(default=0.0, ge=0.0, le=100.0),
     search: str = Query(default="", max_length=160),
-    sort: Literal["score", "timeline"] = Query(default="score"),
+    sort: Literal["score", "timeline"] = Query(default="timeline"),
 ) -> dict:
     clips = list_clips(
         video_id=video_id,
@@ -381,3 +382,17 @@ def remove_clip(clip_id: str) -> dict:
     remove_clip_artifacts(clip)
     delete_clip(clip_id)
     return {"deleted": True, "id": clip_id}
+
+
+@router.delete("")
+def remove_all_clips(video_id: str = Query(default="", max_length=64)) -> dict:
+    if video_id:
+        try:
+            validate_identifier(video_id, "video ID")
+        except ValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    targets = list_clips(video_id=video_id)
+    for clip in targets:
+        remove_clip_artifacts(clip)
+    removed = delete_clips_bulk(video_id=video_id)
+    return {"deleted_count": removed}

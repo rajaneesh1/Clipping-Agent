@@ -239,7 +239,7 @@ const DEFAULT_SETTINGS: SettingsRecord = {
   ollama_model: 'llama3.2:3b',
   whisper_model: 'small',
   whisper_compute_type: 'int8_float16',
-  whisper_language: 'hinglish',
+  whisper_language: 'en',
   publishing_mode: 'review',
   require_first_upload_approval: true,
   auto_subtitles: true,
@@ -974,7 +974,7 @@ async function runAnalyzeHighlightsJob(jobId: string): Promise<void> {
     const targetDuration = video.target_clip_duration || s.default_clip_duration || 30;
     const maxClips = Math.max(5, Math.min(20, s.max_clips_per_video || 15));
     const style = s.content_style || 'talking_head';
-    const langMode = s.whisper_language || 'hinglish';
+    const langMode = s.whisper_language || 'en';
 
     patchJob(jobId, {
       status: 'running',
@@ -1116,18 +1116,25 @@ async function runAnalyzeHighlightsJob(jobId: string): Promise<void> {
       };
     });
 
-    // Greedy NMS non-overlapping selection
+    // Greedy NMS non-overlapping selection + keep only best high-engagement clips in video sequence order
     scored.sort((a, b) => b.engagement_score - a.engagement_score);
-    const selected: ClipRecord[] = [];
+    const nmsSelected: ClipRecord[] = [];
     for (const cand of scored) {
-      const overlaps = selected.some(
+      const overlaps = nmsSelected.some(
         (ex) => cand.start_seconds < ex.end_seconds + 2.5 && cand.end_seconds > ex.start_seconds - 2.5
       );
       if (!overlaps) {
-        selected.push(cand);
-        if (selected.length >= maxClips) break;
+        nmsSelected.push(cand);
+        if (nmsSelected.length >= maxClips) break;
       }
     }
+    const topScore = nmsSelected.length > 0 ? nmsSelected[0].engagement_score : 0;
+    const scoreFloor = Math.max(55, topScore * 0.78);
+    let selected = nmsSelected.filter((c) => c.engagement_score >= scoreFloor);
+    if (selected.length === 0 && nmsSelected.length > 0) {
+      selected = [nmsSelected[0]];
+    }
+    selected.sort((a, b) => a.start_seconds - b.start_seconds || a.end_seconds - b.end_seconds);
 
     mutateStore((st) => {
       st.clips = [...st.clips.filter((c) => !(c.video_id === video.id && c.status === 'draft')), ...selected];
@@ -2682,12 +2689,37 @@ async function startServer() {
       res.json({ cancelled: true, id });
     });
 
+    app.delete('/api/jobs', (_req: Request, res: Response) => {
+      let deletedCount = 0;
+      mutateStore((s) => {
+        const before = s.jobs.length;
+        s.jobs = s.jobs.filter((j) => j.status === 'queued' || j.status === 'running');
+        deletedCount = before - s.jobs.length;
+      });
+      res.json({ deleted_count: deletedCount });
+    });
+
+    app.delete('/api/jobs/:id', (req: Request, res: Response) => {
+      const id = String(req.params.id || '');
+      if (!SAFE_ID_RE.test(id)) return res.status(400).json({ detail: 'Invalid job ID.' });
+      const store = loadStore();
+      const job = store.jobs.find((j) => j.id === id);
+      if (!job) return res.status(404).json({ detail: 'Job not found.' });
+      if (job.status === 'queued' || job.status === 'running') {
+        return res.status(409).json({ detail: 'Cancel this active job before deleting it.' });
+      }
+      mutateStore((s) => {
+        s.jobs = s.jobs.filter((j) => j.id !== id);
+      });
+      res.json({ deleted: true, id });
+    });
+
     app.get('/api/clips', (req: Request, res: Response) => {
       const videoId = String(req.query.video_id || '').trim();
       const durationParam = req.query.duration ? Number(req.query.duration) : null;
       const minScore = Number(req.query.min_score || 0);
       const search = String(req.query.search || '').trim().toLowerCase();
-      const sortBy = String(req.query.sort || 'score');
+      const sortBy = String(req.query.sort || 'timeline');
 
       const store = loadStore();
       const clips = store.clips
@@ -3107,6 +3139,22 @@ async function startServer() {
         s.schedules = s.schedules.filter((sc) => sc.clip_id !== id);
       });
       res.json({ deleted: true, id });
+    });
+
+    app.delete('/api/clips', (req: Request, res: Response) => {
+      const videoId = String(req.query.video_id || '').trim();
+      if (videoId && !SAFE_ID_RE.test(videoId)) return res.status(400).json({ detail: 'Invalid video ID.' });
+      const store = loadStore();
+      const targets = store.clips.filter((c) => !videoId || c.video_id === videoId);
+      for (const clip of targets) {
+        removeClipArtifactsNode(clip);
+      }
+      const removedIds = new Set(targets.map((c) => c.id));
+      mutateStore((s) => {
+        s.clips = s.clips.filter((c) => !removedIds.has(c.id));
+        s.schedules = s.schedules.filter((sc) => !removedIds.has(sc.clip_id));
+      });
+      res.json({ deleted_count: targets.length });
     });
 
     // ---------------- Phase 5: OAuth 2.0 & Publishing ----------------

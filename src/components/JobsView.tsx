@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { AlertCircle, Ban, CheckCircle2, Loader2, RefreshCw, RotateCcw } from 'lucide-react';
+import { AlertCircle, Ban, CheckCircle2, Loader2, RefreshCw, RotateCcw, Trash2 } from 'lucide-react';
 import type { JobItem } from '../types/clipagent';
 import { formatRelativeDate, statusLabel } from '../utils/format';
 
@@ -9,6 +9,8 @@ interface JobsViewProps {
   onRefresh: () => void;
   onRetry: (jobId: string) => Promise<void>;
   onCancel: (jobId: string) => Promise<void>;
+  onDelete: (jobId: string) => Promise<void>;
+  onClearFinished: () => Promise<void>;
   onOpenVideo: (videoId: string) => void;
 }
 
@@ -25,11 +27,16 @@ export function JobsView({
   onRefresh,
   onRetry,
   onCancel,
+  onDelete,
+  onClearFinished,
   onOpenVideo,
 }: JobsViewProps) {
   const [filter, setFilter] = useState('');
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [clearingAll, setClearingAll] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const finishedCount = jobs.filter((j) => j.status !== 'running' && j.status !== 'queued').length;
 
   const visibleJobs = jobs.filter((j) => {
     if (!filter) return true;
@@ -58,6 +65,30 @@ export function JobsView({
       setError(err instanceof Error ? err.message : 'Cancel failed.');
     } finally {
       setBusyId(null);
+    }
+  };
+
+  const handleDelete = async (jobId: string) => {
+    setBusyId(jobId);
+    setError(null);
+    try {
+      await onDelete(jobId);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Delete failed.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleClearFinished = async () => {
+    setClearingAll(true);
+    setError(null);
+    try {
+      await onClearFinished();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not clear jobs.');
+    } finally {
+      setClearingAll(false);
     }
   };
 
@@ -95,6 +126,17 @@ export function JobsView({
               </button>
             ))}
           </div>
+          {finishedCount > 0 && (
+            <button
+              type="button"
+              disabled={clearingAll}
+              onClick={() => void handleClearFinished()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-red-200 dark:border-red-500/30 bg-white dark:bg-[#161920] px-3 py-1.5 text-xs font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-500/10 disabled:opacity-50 whitespace-nowrap shrink-0"
+            >
+              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+              {clearingAll ? 'Clearing...' : `Clear Finished (${finishedCount})`}
+            </button>
+          )}
           <button
             type="button"
             onClick={onRefresh}
@@ -209,6 +251,18 @@ export function JobsView({
                       >
                         <Ban className="h-3.5 w-3.5" aria-hidden="true" />
                         Cancel
+                      </button>
+                    )}
+                    {!isActive && (
+                      <button
+                        type="button"
+                        disabled={busyId === job.id}
+                        aria-label={`Delete job ${job.video_title || job.id}`}
+                        onClick={() => void handleDelete(job.id)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-[#2F3545] px-2.5 py-1.5 text-xs font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-500/10 disabled:opacity-50 whitespace-nowrap shrink-0"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                        Delete
                       </button>
                     )}
                   </div>

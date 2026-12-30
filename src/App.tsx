@@ -189,6 +189,16 @@ export default function App() {
     await Promise.all([loadJobs(), loadVideos(search, statusFilter)]);
   };
 
+  const handleDeleteJob = async (jobId: string) => {
+    await api.deleteJob(jobId);
+    setJobs((prev) => prev.filter((j) => j.id !== jobId));
+  };
+
+  const handleClearFinishedJobs = async () => {
+    await api.clearFinishedJobs();
+    setJobs((prev) => prev.filter((j) => j.status === 'queued' || j.status === 'running'));
+  };
+
   const handleReprocessVideo = async (videoId: string) => {
     const { job } = await api.reprocessVideo(videoId);
     setJobs((prev) => [job, ...prev]);
@@ -258,6 +268,11 @@ export default function App() {
   const handleDeleteClip = async (clipId: string) => {
     await api.deleteClip(clipId);
     setClips((prev) => prev.filter((c) => c.id !== clipId));
+  };
+
+  const handleDeleteAllClips = async (videoId?: string) => {
+    await api.deleteAllClips(videoId);
+    setClips((prev) => (videoId ? prev.filter((c) => c.video_id !== videoId) : []));
   };
 
   const handleRenderClip = async (clipId: string, opts: ClipRenderOptions) => {
@@ -437,6 +452,8 @@ export default function App() {
               onRefresh={() => void loadJobs()}
               onRetry={handleRetryJob}
               onCancel={handleCancelJob}
+              onDelete={handleDeleteJob}
+              onClearFinished={handleClearFinishedJobs}
               onOpenVideo={(vid) => {
                 setSelectedVideoId(vid);
                 setSection('library');
@@ -462,6 +479,7 @@ export default function App() {
               onUploadSfx={handleUploadSfx}
               onDeleteSfx={handleDeleteSfx}
               onDeleteClip={handleDeleteClip}
+              onDeleteAllClips={handleDeleteAllClips}
               onScheduleClip={(clipId) => {
                 setScheduleClipId(clipId);
                 setSection('publishing');

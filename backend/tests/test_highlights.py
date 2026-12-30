@@ -12,10 +12,12 @@ from backend import database
 from backend.config import settings as _global_settings
 from backend.services.audio_energy_service import analyze_wav_chunk, summarize_window_audio
 from backend.services.highlight_pipeline import (
+    filter_engaging_clips,
     run_highlight_detection,
     suppress_overlapping_candidates,
 )
 from backend.services.scene_motion_service import detect_scene_changes
+from backend.services.whisper_service import resolve_whisper_task_params
 
 
 class HighlightTests(unittest.TestCase):
@@ -44,7 +46,66 @@ class HighlightTests(unittest.TestCase):
         self.assertEqual(s["content_style"], "talking_head")
         self.assertEqual(s["ollama_model"], "llama3.2:3b")
         self.assertEqual(s["max_clips_per_video"], 15)
-        self.assertEqual(s["whisper_language"], "hinglish")
+        self.assertEqual(s["whisper_language"], "en")
+
+    def test_whisper_english_uses_translate_task(self) -> None:
+        lang, task, prompt = resolve_whisper_task_params("en")
+        self.assertIsNone(lang)
+        self.assertEqual(task, "translate")
+        self.assertIsNone(prompt)
+
+        lang_h, task_h, prompt_h = resolve_whisper_task_params("hinglish")
+        self.assertIsNone(lang_h)
+        self.assertEqual(task_h, "transcribe")
+        self.assertIsNotNone(prompt_h)
+
+    def test_filter_engaging_clips_drops_weak_and_sorts_sequentially(self) -> None:
+        candidates = [
+            {"start_seconds": 120.0, "end_seconds": 150.0, "engagement_score": 88.0, "score_breakdown": {"hook_strength": 85.0}},
+            {"start_seconds": 30.0, "end_seconds": 60.0, "engagement_score": 76.0, "score_breakdown": {"hook_strength": 72.0}},
+            {"start_seconds": 70.0, "end_seconds": 100.0, "engagement_score": 44.0, "score_breakdown": {"hook_strength": 40.0}},  # weak filler
+        ]
+        kept = filter_engaging_clips(candidates, ollama_used=True)
+        self.assertEqual([c["start_seconds"] for c in kept], [30.0, 120.0])
+
+        # Signal-only mode also drops weak tail and orders sequentially
+        kept_sig = filter_engaging_clips(candidates, ollama_used=False)
+        self.assertEqual([c["start_seconds"] for c in kept_sig], [30.0, 120.0])
+
+    def test_job_and_clip_delete_helpers(self) -> None:
+        video = database.create_video(
+            source_type="local",
+            title="Cleanup Test Video",
+            duration_seconds=90.0,
+            target_clip_duration=30,
+        )
+        j_done = database.create_job(video["id"], "ingest_local", stage="Done")
+        database.update_job(j_done["id"], status="completed")
+        j_active = database.create_job(video["id"], "render_clip", stage="Running")
+        database.update_job(j_active["id"], status="running")
+
+        removed_jobs = database.clear_finished_jobs()
+        self.assertEqual(removed_jobs, 1)
+        remaining_ids = [j["id"] for j in database.list_jobs()]
+        self.assertIn(j_active["id"], remaining_ids)
+        self.assertNotIn(j_done["id"], remaining_ids)
+        self.assertTrue(database.delete_job(j_active["id"]))
+
+        database.replace_video_clips(
+            video["id"],
+            [
+                {"title": "Second", "start_seconds": 45.0, "end_seconds": 75.0, "duration_seconds": 30.0, "engagement_score": 90.0},
+                {"title": "First", "start_seconds": 5.0, "end_seconds": 35.0, "duration_seconds": 30.0, "engagement_score": 78.0},
+            ],
+            analysis_engine="signal",
+            content_style="talking_head",
+            language_mode="en",
+        )
+        # Default list_clips sort is sequential timeline order
+        ordered = database.list_clips(video_id=video["id"])
+        self.assertEqual([c["title"] for c in ordered], ["First", "Second"])
+        self.assertEqual(database.delete_clips_bulk(video_id=video["id"]), 2)
+        self.assertEqual(database.list_clips(video_id=video["id"]), [])
 
     def test_suppress_overlapping_candidates_enforces_gap_and_limit(self) -> None:
         candidates = [

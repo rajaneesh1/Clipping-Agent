@@ -167,6 +167,18 @@ export const api = {
     });
   },
 
+  deleteJob(id: string): Promise<{ deleted: boolean; id: string }> {
+    return requestJson<{ deleted: boolean; id: string }>(`/api/jobs/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  },
+
+  clearFinishedJobs(): Promise<{ deleted_count: number }> {
+    return requestJson<{ deleted_count: number }>('/api/jobs', {
+      method: 'DELETE',
+    });
+  },
+
   listClips(params?: {
     video_id?: string;
     duration?: number;
@@ -233,6 +245,13 @@ export const api = {
       `/api/clips/${encodeURIComponent(clipId)}`,
       { method: 'DELETE' }
     );
+  },
+
+  deleteAllClips(videoId?: string): Promise<{ deleted_count: number }> {
+    const qs = videoId ? `?video_id=${encodeURIComponent(videoId)}` : '';
+    return requestJson<{ deleted_count: number }>(`/api/clips${qs}`, {
+      method: 'DELETE',
+    });
   },
 
   renderClip(

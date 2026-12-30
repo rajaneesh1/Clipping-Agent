@@ -186,7 +186,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "ollama_model": "llama3.2:3b",  # lightweight 4 GB VRAM default
     "whisper_model": "small",
     "whisper_compute_type": "int8_float16",  # int8_float16 | float16 | int8
-    "whisper_language": "hinglish",  # hinglish | en | hi | auto
+    "whisper_language": "en",  # en (auto-translate to English) | hinglish | hi | auto
     "publishing_mode": "review",  # review | automatic
     "require_first_upload_approval": True,
     "auto_subtitles": True,
@@ -551,6 +551,18 @@ def update_job(job_id: str, **fields: Any) -> dict[str, Any] | None:
     return get_job(job_id)
 
 
+def delete_job(job_id: str) -> bool:
+    with get_connection() as conn:
+        cur = conn.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
+        return cur.rowcount > 0
+
+
+def clear_finished_jobs() -> int:
+    with get_connection() as conn:
+        cur = conn.execute("DELETE FROM jobs WHERE status IN ('completed', 'failed', 'cancelled')")
+        return cur.rowcount
+
+
 def log_error(stage: str, message: str, job_id: str | None = None, video_id: str | None = None, error_code: str | None = None) -> None:
     eid = f"err_{uuid.uuid4().hex[:10]}"
     with get_connection() as conn:
@@ -601,7 +613,7 @@ def list_clips(
     duration: int | None = None,
     min_score: float = 0.0,
     search: str = "",
-    sort_by: str = "score",
+    sort_by: str = "timeline",
 ) -> list[dict[str, Any]]:
     clauses: list[str] = []
     params: list[Any] = []
@@ -622,9 +634,9 @@ def list_clips(
         params.extend([like, like, like, like])
     where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     order = (
-        "c.start_seconds ASC"
-        if sort_by == "timeline"
-        else "COALESCE(c.engagement_score, 0) DESC, c.start_seconds ASC"
+        "COALESCE(c.engagement_score, 0) DESC, c.start_seconds ASC"
+        if sort_by == "score"
+        else "c.start_seconds ASC, COALESCE(c.engagement_score, 0) DESC"
     )
     with get_connection() as conn:
         rows = conn.execute(
@@ -762,6 +774,15 @@ def delete_clip(clip_id: str) -> bool:
     with get_connection() as conn:
         cur = conn.execute("DELETE FROM clips WHERE id = ?", (clip_id,))
         return cur.rowcount > 0
+
+
+def delete_clips_bulk(video_id: str = "") -> int:
+    with get_connection() as conn:
+        if video_id:
+            cur = conn.execute("DELETE FROM clips WHERE video_id = ?", (video_id,))
+        else:
+            cur = conn.execute("DELETE FROM clips")
+        return cur.rowcount
 
 
 def upsert_oauth_account(

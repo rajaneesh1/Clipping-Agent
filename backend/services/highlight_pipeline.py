@@ -195,6 +195,39 @@ def suppress_overlapping_candidates(
     return selected
 
 
+def filter_engaging_clips(
+    selected: list[dict[str, Any]],
+    *,
+    ollama_used: bool = False,
+    min_llm_score: float = 62.0,
+    min_signal_floor: float = 55.0,
+    relative_ratio: float = 0.78,
+) -> list[dict[str, Any]]:
+    """Keep only high-engagement clips from a human viewer perspective, sorted in video sequence order."""
+    if not selected:
+        return []
+    ranked = sorted(selected, key=lambda c: float(c.get("engagement_score", 0.0)), reverse=True)
+    top_score = float(ranked[0].get("engagement_score", 0.0))
+
+    if ollama_used:
+        kept = [
+            c
+            for c in ranked
+            if float(c.get("engagement_score", 0.0)) >= min_llm_score
+            and float((c.get("score_breakdown") or {}).get("hook_strength", c.get("engagement_score", 0.0))) >= 55.0
+        ]
+    else:
+        floor = max(min_signal_floor, top_score * relative_ratio)
+        kept = [c for c in ranked if float(c.get("engagement_score", 0.0)) >= floor]
+
+    if not kept:
+        kept = [ranked[0]]
+
+    # Present clips strictly in chronological sequence matching the source video
+    kept.sort(key=lambda c: (float(c["start_seconds"]), float(c["end_seconds"])))
+    return kept
+
+
 def _fallback_reason(audio: dict[str, Any], visual: dict[str, Any], content_style: str) -> str:
     notes: list[str] = []
     spikes = int(audio.get("spike_count", 0))
@@ -230,7 +263,7 @@ def run_highlight_detection(
     hardware_mode = str(settings_dict.get("hardware_mode") or "nvidia_cuda")
     whisper_model = str(settings_dict.get("whisper_model") or "small")
     whisper_compute = str(settings_dict.get("whisper_compute_type") or "int8_float16")
-    language_mode = str(settings_dict.get("whisper_language") or "hinglish")
+    language_mode = str(settings_dict.get("whisper_language") or "en")
     ollama_url = str(settings_dict.get("ollama_base_url") or "http://127.0.0.1:11434")
     ollama_model = str(settings_dict.get("ollama_model") or "llama3.2:3b")
 
@@ -277,17 +310,22 @@ def run_highlight_detection(
     whisper_info: dict[str, Any] = {"used": False, "reason": "faster-whisper not installed"}
 
     if is_whisper_installed() and any(c.get("audio_ready") for c in chunks):
+        lang_stage_label = (
+            "Transcribing Speech (English)"
+            if language_mode == "en"
+            else f"Transcribing Speech ({language_mode.capitalize()})"
+        )
         if on_progress:
             on_progress(
                 42.0,
-                "Transcribing Speech (Hinglish)",
+                lang_stage_label,
                 f"Running faster-whisper '{whisper_model}' ({hardware_mode}) chunk-by-chunk...",
             )
 
         def _whisper_progress(done: int, total: int, msg: str) -> None:
             pct = 42.0 + (done / max(1, total)) * 30.0
             if on_progress:
-                on_progress(round(pct, 1), "Transcribing Speech (Hinglish)", msg)
+                on_progress(round(pct, 1), lang_stage_label, msg)
 
         tx_result = transcribe_chunks(
             chunks,
@@ -415,9 +453,10 @@ def run_highlight_detection(
             }
 
     if on_progress:
-        on_progress(95.0, "Removing Overlaps", f"Selecting top {max_clips} non-overlapping highlight clips...")
+        on_progress(95.0, "Selecting Best Clips", "Filtering for highest-engagement moments and sorting in video order...")
 
-    selected = suppress_overlapping_candidates(candidates_for_llm, max_clips=max_clips, min_gap_seconds=2.5)
+    selected_raw = suppress_overlapping_candidates(candidates_for_llm, max_clips=max_clips, min_gap_seconds=2.5)
+    selected = filter_engaging_clips(selected_raw, ollama_used=ollama_used)
 
     engine_parts: list[str] = ["audio-energy", "scdet-scenes"]
     if whisper_info["used"]:

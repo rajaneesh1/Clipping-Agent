@@ -56,7 +56,7 @@ def score_candidates_with_ollama(
     model: str = "llama3.2:3b",
     base_url: str | None = None,
     content_style: str = "talking_head",
-    language_mode: str = "hinglish",
+    language_mode: str = "en",
     batch_size: int = 5,
 ) -> dict[int, dict[str, Any]]:
     """Score and copy-write candidate clip windows via local Ollama.
@@ -65,11 +65,17 @@ def score_candidates_with_ollama(
     """
     endpoint = _validate_local_url(base_url or settings.ollama_base_url)
     guidance = CONTENT_STYLE_GUIDANCE.get(content_style, CONTENT_STYLE_GUIDANCE["talking_head"])
-    lang_note = (
-        "The video uses a Hindi + English (Hinglish) mix. Write catchy titles/hooks in natural English or Hinglish matching the transcript."
-        if language_mode == "hinglish"
-        else f"Transcript language mode: {language_mode}."
-    )
+    if language_mode == "en":
+        lang_note = (
+            "Write ALL titles, hook_text, hook_options, descriptions, and reasons in natural, punchy English "
+            "(translating any Hindi/Hinglish ideas accurately)."
+        )
+    elif language_mode == "hinglish":
+        lang_note = (
+            "The video uses a Hindi + English (Hinglish) mix. Write catchy titles/hooks in natural English or Hinglish matching the transcript."
+        )
+    else:
+        lang_note = f"Transcript language mode: {language_mode}."
 
     results: dict[int, dict[str, Any]] = {}
 
@@ -91,13 +97,16 @@ def score_candidates_with_ollama(
         prompt = (
             f"You are an expert short-form video editor analyzing '{video_title}'.\n"
             f"{guidance}\n{lang_note}\n\n"
-            "Score each candidate clip window from 0 to 100 and write engaging YouTube Shorts / Instagram Reels metadata.\n"
+            "Judge each candidate strictly like a real human scrolling Reels/Shorts:\n"
+            "- High score (70-100): grabs attention in the first 2 seconds, sparks curiosity/emotion/surprise/relatability/debate, tells a complete mini-story, and delivers a clear payoff.\n"
+            "- Medium score (50-69): decent context but slower start or mild payoff.\n"
+            "- Low score (0-49): greetings, filler, sponsor reads, rambling, mid-thought cutoffs, or boring transitions with no emotional pull. BE STRICT so weak clips get filtered out.\n\n"
             "Respond strictly as JSON with a top-level key 'clips' containing an array of objects with these exact keys:\n"
             "window_index (int), engagement_score (0-100), hook_strength (0-100), payoff_clarity (0-100), "
             "title (concise max 65 chars), hook_text (short 2s opening overlay line max 9 words strictly grounded in the transcript), "
             "hook_options (array of 3 distinct 2s hook lines max 9 words each that match what the transcript actually says — do not invent claims), "
             "description (1-2 engaging sentences), hashtags (array of 3-5 lowercase hashtags without spaces), "
-            "reason (brief 1 sentence why viewers will stay).\n\n"
+            "reason (brief 1 sentence explaining the human hook/emotion/payoff).\n\n"
             f"Candidates:\n{json.dumps(compact_items, ensure_ascii=False)}"
         )
 

@@ -62,6 +62,7 @@ interface ClipsViewProps {
   onUploadSfx: (file: File, name?: string) => Promise<SoundEffectAsset>;
   onDeleteSfx: (assetId: string) => Promise<void>;
   onDeleteClip: (clipId: string) => Promise<void>;
+  onDeleteAllClips: (videoId?: string) => Promise<void>;
   onScheduleClip?: (clipId: string) => void;
 }
 
@@ -84,14 +85,17 @@ export function ClipsView({
   onUploadSfx,
   onDeleteSfx,
   onDeleteClip,
+  onDeleteAllClips,
   onScheduleClip,
 }: ClipsViewProps) {
   const [durationFilter, setDurationFilter] = useState<(typeof DURATION_FILTERS)[number]>('all');
   const [videoFilter, setVideoFilter] = useState('');
-  const [sortBy, setSortBy] = useState<'score' | 'timeline'>('score');
+  const [sortBy, setSortBy] = useState<'score' | 'timeline'>('timeline');
   const [search, setSearch] = useState('');
   const [selectedClipId, setSelectedClipId] = useState<string | null>(null);
   const [previewMode, setPreviewMode] = useState<'rendered' | 'source'>('source');
+  const [confirmClearAll, setConfirmClearAll] = useState(false);
+  const [clearingClips, setClearingClips] = useState(false);
 
   const [editTitle, setEditTitle] = useState('');
   const [editHook, setEditHook] = useState('');
@@ -544,25 +548,71 @@ export function ClipsView({
           aria-label="Sort clips"
           className="rounded-lg border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#161920] px-3 py-1.5 text-xs text-slate-900 dark:text-slate-100"
         >
+          <option value="timeline">Timeline order (as in video)</option>
           <option value="score">Highest score first</option>
-          <option value="timeline">Timeline order</option>
         </select>
 
-        {unrenderedCount > 0 && (
-          <button
-            type="button"
-            disabled={batchSubmitting}
-            onClick={() => void handleBatchRender()}
-            className="sm:ml-auto inline-flex items-center gap-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 px-3.5 py-1.5 text-xs font-medium text-white disabled:opacity-50 whitespace-nowrap shrink-0 transition-colors"
-          >
-            {batchSubmitting ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+        <div className="sm:ml-auto flex flex-wrap items-center gap-2">
+          {unrenderedCount > 0 && (
+            <button
+              type="button"
+              disabled={batchSubmitting}
+              onClick={() => void handleBatchRender()}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 px-3.5 py-1.5 text-xs font-medium text-white disabled:opacity-50 whitespace-nowrap shrink-0 transition-colors"
+            >
+              {batchSubmitting ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+              ) : (
+                <Film className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
+              Render All ({unrenderedCount})
+            </button>
+          )}
+          {clips.length > 0 && (
+            confirmClearAll ? (
+              <div className="inline-flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={clearingClips}
+                  onClick={async () => {
+                    setClearingClips(true);
+                    setFeedback(null);
+                    try {
+                      await onDeleteAllClips(videoFilter || undefined);
+                      setSelectedClipId(null);
+                      setConfirmClearAll(false);
+                      setFeedback({ kind: 'info', text: 'Deleted clips cleanly.' });
+                    } catch (err) {
+                      setFeedback({ kind: 'error', text: err instanceof Error ? err.message : 'Could not delete clips.' });
+                    } finally {
+                      setClearingClips(false);
+                    }
+                  }}
+                  className="rounded-lg bg-red-600 hover:bg-red-700 px-2.5 py-1.5 text-xs font-medium text-white disabled:opacity-50 whitespace-nowrap shrink-0"
+                >
+                  {clearingClips ? 'Deleting...' : videoFilter ? 'Confirm delete video clips' : 'Confirm delete all'}
+                </button>
+                <button
+                  type="button"
+                  disabled={clearingClips}
+                  onClick={() => setConfirmClearAll(false)}
+                  className="rounded-lg border border-slate-200 dark:border-[#232732] px-2 py-1.5 text-xs text-slate-600 dark:text-slate-300"
+                >
+                  Cancel
+                </button>
+              </div>
             ) : (
-              <Film className="h-3.5 w-3.5" aria-hidden="true" />
-            )}
-            Render All ({unrenderedCount})
-          </button>
-        )}
+              <button
+                type="button"
+                onClick={() => setConfirmClearAll(true)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-red-200 dark:border-red-500/30 bg-white dark:bg-[#161920] px-3 py-1.5 text-xs font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-500/10 whitespace-nowrap shrink-0"
+              >
+                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                {videoFilter ? 'Delete Video Clips' : 'Delete All'}
+              </button>
+            )
+          )}
+        </div>
       </div>
 
       {feedback && (
@@ -1339,11 +1389,18 @@ export function ClipsView({
             const renderJob = activeRenderJobByClip.get(clip.id);
             const isCardRendering = Boolean(renderJob || clip.status === 'rendering');
             return (
-              <button
+              <div
                 key={clip.id}
-                type="button"
+                role="button"
+                tabIndex={0}
                 onClick={() => setSelectedClipId(clip.id)}
-                className={`text-left rounded-xl border bg-white dark:bg-[#161920] p-4 flex flex-col justify-between gap-3 transition-colors ${
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    setSelectedClipId(clip.id);
+                  }
+                }}
+                className={`cursor-pointer text-left rounded-xl border bg-white dark:bg-[#161920] p-4 flex flex-col justify-between gap-3 transition-colors ${
                   isSelected
                     ? 'border-blue-600 dark:border-blue-500'
                     : 'border-slate-200 dark:border-[#232732] hover:border-slate-300 dark:hover:border-[#343B4D]'
@@ -1407,12 +1464,33 @@ export function ClipsView({
                       {clip.status === 'approved' ? 'Approved' : 'Draft'} · {formatDuration(clip.duration_seconds)}
                     </span>
                   )}
-                  <span className="inline-flex items-center gap-1 font-medium text-blue-600 dark:text-blue-400 shrink-0">
-                    <Play className="h-3 w-3" aria-hidden="true" />
-                    {clip.has_file ? 'Watch' : 'Preview'}
-                  </span>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      aria-label={`Delete clip ${clip.title}`}
+                      onClick={async (e) => {
+                        e.stopPropagation();
+                        try {
+                          if (selectedClipId === clip.id) setSelectedClipId(null);
+                          await onDeleteClip(clip.id);
+                        } catch (err) {
+                          setFeedback({
+                            kind: 'error',
+                            text: err instanceof Error ? err.message : 'Could not delete clip.',
+                          });
+                        }
+                      }}
+                      className="p-1 rounded text-slate-400 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-500/10"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                    <span className="inline-flex items-center gap-1 font-medium text-blue-600 dark:text-blue-400">
+                      <Play className="h-3 w-3" aria-hidden="true" />
+                      {clip.has_file ? 'Watch' : 'Preview'}
+                    </span>
+                  </div>
                 </div>
-              </button>
+              </div>
             );
           })}
         </div>

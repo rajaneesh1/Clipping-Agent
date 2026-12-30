@@ -383,10 +383,10 @@ export function SettingsView({
                 }
                 className="w-full rounded-lg border border-slate-300 dark:border-[#2A2F3D] bg-white dark:bg-[#0F1115] px-3 py-2 text-sm text-slate-900 dark:text-slate-100"
               >
-                <option value="hinglish">Hindi & English (Hinglish) mix</option>
-                <option value="en">English only</option>
+                <option value="en">English (translate Hindi/Hinglish speech to English)</option>
+                <option value="hinglish">Hindi & English (as spoken / original script)</option>
                 <option value="hi">Hindi only</option>
-                <option value="auto">Auto-detect per video</option>
+                <option value="auto">Auto-detect original language</option>
               </select>
             </label>
 

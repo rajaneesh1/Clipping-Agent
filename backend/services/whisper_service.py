@@ -22,6 +22,22 @@ HINGLISH_PROMPT = (
 )
 
 
+def resolve_whisper_task_params(language_mode: str) -> tuple[str | None, str, str | None]:
+    """Return (language, task, initial_prompt) for faster-whisper.
+
+    Using task='translate' when language_mode='en' guarantees English subtitles
+    even when the source audio is Hindi, Hinglish, or another language.
+    """
+    mode = (language_mode or "en").strip().lower()
+    if mode == "en":
+        return None, "translate", None
+    if mode == "hi":
+        return "hi", "transcribe", None
+    if mode == "hinglish":
+        return None, "transcribe", HINGLISH_PROMPT
+    return None, "transcribe", None
+
+
 class WhisperUnavailableError(RuntimeError):
     """Raised when faster-whisper is not installed."""
 
@@ -47,7 +63,7 @@ def transcribe_chunks(
     model_size: str = "small",
     hardware_mode: str = "nvidia_cuda",
     compute_type: str = "int8_float16",
-    language_mode: str = "hinglish",
+    language_mode: str = "en",
     on_progress: Callable[[int, int, str], None] | None = None,
     should_cancel: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
@@ -90,19 +106,7 @@ def transcribe_chunks(
             ) from exc
         raise RuntimeError(f"Could not load faster-whisper model '{model_size}': {exc}") from exc
 
-    lang_arg: str | None = None
-    initial_prompt: str | None = None
-    if language_mode == "en":
-        lang_arg = "en"
-    elif language_mode == "hi":
-        lang_arg = "hi"
-    elif language_mode == "hinglish":
-        # Auto-detect per chunk with a bilingual Hinglish prompt so code-switched
-        # Hindi + English sentences preserve both languages faithfully.
-        lang_arg = None
-        initial_prompt = HINGLISH_PROMPT
-    else:
-        lang_arg = None
+    lang_arg, task_arg, initial_prompt = resolve_whisper_task_params(language_mode)
 
     all_segments: list[dict[str, Any]] = []
     detected_languages: set[str] = set()
@@ -122,7 +126,7 @@ def transcribe_chunks(
             segments_iter, info = model.transcribe(
                 str(wav_path),
                 language=lang_arg,
-                task="transcribe",
+                task=task_arg,
                 initial_prompt=initial_prompt,
                 vad_filter=True,
                 vad_parameters={"min_silence_duration_ms": 450},
@@ -168,4 +172,5 @@ def transcribe_chunks(
         "compute_type": effective_compute,
         "model_size": model_size,
         "language_mode": language_mode,
+        "task_used": task_arg,
     }
