@@ -13,7 +13,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from .config import settings
 from .database import init_db, recover_interrupted_jobs
-from .routers import clips, jobs, publishing, system, videos
+from .routers import clips, jobs, publishing, sfx, system, videos
 
 
 @asynccontextmanager
@@ -43,5 +43,6 @@ app.include_router(system.router)
 app.include_router(videos.router)
 app.include_router(jobs.router)
 app.include_router(clips.router)
+app.include_router(sfx.router)
 app.include_router(publishing.router)
 app.include_router(publishing.callback_router)

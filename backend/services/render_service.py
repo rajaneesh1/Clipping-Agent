@@ -13,11 +13,13 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any, Callable
 
 from ..config import settings
-from .ffprobe_service import extract_thumbnail
+from .crop_service import build_crop_x_expression, detect_crop_keyframes
+from .ffprobe_service import extract_thumbnail, probe_video
 from .subtitle_service import escape_ffmpeg_filter_path, write_clip_subtitles
 
 
@@ -68,6 +70,7 @@ def _build_filter_complex(
     layout: str,
     dynamic_zoom: bool,
     ass_path: Path | None,
+    crop_x_expr: str = "clip((iw-ow)*0.5000,0,iw-ow)",
 ) -> str:
     """Compose FFmpeg filter_complex graph for 1080x1920 output."""
     if layout == "blur_fit":
@@ -80,10 +83,10 @@ def _build_filter_complex(
             f"[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1[framed]"
         )
     else:
-        # Talking-head smart center crop filling 1080x1920 cleanly
+        # Talking-head / action smart crop with smooth horizontal tracking or manual override
         base = (
             f"[0:v]scale={OUT_WIDTH}:{OUT_HEIGHT}:force_original_aspect_ratio=increase,"
-            f"crop={OUT_WIDTH}:{OUT_HEIGHT},setsar=1[framed]"
+            f"crop={OUT_WIDTH}:{OUT_HEIGHT}:x='{crop_x_expr}':y=(ih-oh)/2,setsar=1[framed]"
         )
 
     chain_label = "framed"
@@ -114,17 +117,65 @@ def _build_filter_complex(
     return ";".join(stages)
 
 
+def _build_sfx_audio_filter(
+    *,
+    has_audio: bool,
+    sfx_items: list[dict[str, Any]],
+    duration_sec: float,
+) -> str:
+    """Build FFmpeg audio filtergraph mixing delayed SFX with sidechain ducking under speech."""
+    sfx_labels: list[str] = []
+    stages: list[str] = []
+
+    for idx, item in enumerate(sfx_items):
+        input_idx = idx + 1  # 0 is main video
+        delay_ms = max(0, int(round(float(item.get("start_seconds") or 0.0) * 1000.0)))
+        vol = max(0.0, min(1.5, float(item.get("volume", 0.4))))
+        label = f"sfx{idx}"
+        stages.append(
+            f"[{input_idx}:a:0]aformat=sample_rates=48000:channel_layouts=stereo,"
+            f"volume={vol:.3f},adelay={delay_ms}|{delay_ms}[{label}]"
+        )
+        sfx_labels.append(f"[{label}]")
+
+    if len(sfx_labels) == 1:
+        # Strip brackets for clean reuse or pass through anull
+        stages.append(f"{sfx_labels[0]}apad=whole_dur={duration_sec:.2f},atrim=0:{duration_sec:.2f}[sfx_bus]")
+    else:
+        stages.append(
+            f"{''.join(sfx_labels)}amix=inputs={len(sfx_labels)}:duration=longest:dropout_transition=0:normalize=0,"
+            f"apad=whole_dur={duration_sec:.2f},atrim=0:{duration_sec:.2f}[sfx_bus]"
+        )
+
+    if has_audio:
+        # Speech priority: sidechaincompress smoothly ducks SFX underneath spoken voice
+        stages.append("[0:a:0]aformat=sample_rates=48000:channel_layouts=stereo,asplit=2[speech_main][speech_sc]")
+        stages.append(
+            "[sfx_bus][speech_sc]sidechaincompress=threshold=0.03:ratio=6:attack=15:release=250:makeup=1[sfx_ducked]"
+        )
+        stages.append(
+            "[speech_main][sfx_ducked]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
+            "loudnorm=I=-16:TP=-1.5:LRA=11[aout]"
+        )
+    else:
+        stages.append("[sfx_bus]loudnorm=I=-16:TP=-1.5:LRA=11[aout]")
+
+    return ";".join(stages)
+
+
 def render_clip_to_vertical_mp4(
     *,
     source_path: Path,
     clip: dict[str, Any],
     layout: str = "smart_crop",
+    crop_x_override: float | None = None,
     burn_subtitles: bool = True,
     include_hook: bool = True,
     dynamic_zoom: bool = True,
     hardware_mode: str = "nvidia_cuda",
     ffmpeg_threads: int = 0,
     has_audio: bool = True,
+    sound_effects: list[dict[str, Any]] | None = None,
     on_progress: Callable[[float, str], None] | None = None,
     should_cancel: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
@@ -151,6 +202,7 @@ def render_clip_to_vertical_mp4(
         clip_id=clip_id,
         transcript_excerpt=str(clip.get("transcript_excerpt") or ""),
         duration_seconds=duration_sec,
+        word_timestamps=clip.get("transcript_words"),
         hook_text=clip.get("hook_text"),
         burn_subtitles=burn_subtitles,
         include_hook=include_hook,
@@ -160,11 +212,51 @@ def render_clip_to_vertical_mp4(
     encoder = "h264_nvenc" if use_nvenc else "libx264"
 
     effective_layout = layout if layout in {"smart_crop", "blur_fit"} else "smart_crop"
+    tracking_mode = "blur_fit"
+    crop_keyframes_count = 0
+    crop_x_expr = "clip((iw-ow)*0.5000,0,iw-ow)"
+
+    if effective_layout == "smart_crop":
+        if crop_x_override is not None:
+            tracking_mode = "manual_override"
+            crop_x_expr = build_crop_x_expression(manual_crop_x=float(crop_x_override))
+        else:
+            if on_progress:
+                on_progress(3.0, "Tracking face / main action for smooth 9:16 crop...")
+            track = detect_crop_keyframes(source_path, start_sec, duration_sec)
+            tracking_mode = str(track.get("mode_used") or "center_fallback")
+            keyframes = list(track.get("keyframes") or [])
+            crop_keyframes_count = len(keyframes)
+            crop_x_expr = build_crop_x_expression(keyframes=keyframes)
+
+    valid_sfx: list[dict[str, Any]] = []
+    for item in sound_effects or []:
+        p = Path(str(item.get("file_path") or ""))
+        if not p.is_file():
+            raise FileNotFoundError(f"Sound effect file not found: {item.get('name') or p.name}")
+        valid_sfx.append(
+            {
+                "file_path": str(p),
+                "start_seconds": max(0.0, min(duration_sec, float(item.get("start_seconds") or 0.0))),
+                "volume": max(0.0, min(1.5, float(item.get("volume", 0.4)))),
+                "name": str(item.get("name") or p.stem),
+            }
+        )
+    valid_sfx = valid_sfx[:10]
+
     filter_complex = _build_filter_complex(
         layout=effective_layout,
         dynamic_zoom=dynamic_zoom,
         ass_path=sub_info["ass_path"],
+        crop_x_expr=crop_x_expr,
     )
+    if valid_sfx:
+        audio_graph = _build_sfx_audio_filter(
+            has_audio=has_audio,
+            sfx_items=valid_sfx,
+            duration_sec=duration_sec,
+        )
+        filter_complex = f"{filter_complex};{audio_graph}"
 
     cmd = ["ffmpeg", "-y", "-nostdin", "-hide_banner", "-progress", "pipe:1", "-nostats"]
     if ffmpeg_threads > 0:
@@ -178,14 +270,17 @@ def render_clip_to_vertical_mp4(
             f"{duration_sec:.2f}",
             "-i",
             str(source_path),
-            "-filter_complex",
-            filter_complex,
-            "-map",
-            "[vout]",
         ]
     )
+    for item in valid_sfx:
+        cmd.extend(["-i", item["file_path"]])
 
-    if has_audio:
+    cmd.extend(["-filter_complex", filter_complex, "-map", "[vout]"])
+
+    expect_audio = bool(has_audio or valid_sfx)
+    if valid_sfx:
+        cmd.extend(["-map", "[aout]", "-c:a", "aac", "-b:a", "160k", "-ar", "48000"])
+    elif has_audio:
         cmd.extend(
             [
                 "-map",
@@ -260,7 +355,17 @@ def render_clip_to_vertical_mp4(
     if proc.returncode != 0 or not temp_mp4.is_file() or temp_mp4.stat().st_size == 0:
         temp_mp4.unlink(missing_ok=True)
         err_tail = "".join(stderr_chunks).strip()[-360:] or "FFmpeg clip export failed."
-        raise RuntimeError(f"FFmpeg render error: {err_tail}")
+        msg = f"FFmpeg render error: {err_tail}"
+        print(f"[ClipAgent ERROR] {clip_id}: {msg}", file=sys.stderr, flush=True)
+        raise RuntimeError(msg)
+
+    # Verify exported container strictly with ffprobe before replacing output MP4
+    try:
+        verified = verify_rendered_clip(temp_mp4, expect_audio=expect_audio)
+    except Exception as exc:
+        temp_mp4.unlink(missing_ok=True)
+        print(f"[ClipAgent ERROR] {clip_id} ffprobe check failed: {exc}", file=sys.stderr, flush=True)
+        raise
 
     temp_mp4.replace(output_mp4)
     has_thumb = extract_thumbnail(output_mp4, thumb_jpg, duration_sec)
@@ -272,7 +377,40 @@ def render_clip_to_vertical_mp4(
         "file_size_bytes": output_mp4.stat().st_size,
         "encoder_used": encoder,
         "render_layout": effective_layout,
+        "tracking_mode": tracking_mode,
+        "crop_keyframes_count": crop_keyframes_count,
+        "sfx_count": len(valid_sfx),
         "resolution": f"{OUT_WIDTH}x{OUT_HEIGHT}",
+        "video_codec": verified["video_codec"],
+        "audio_codec": verified["audio_codec"],
+        "verified_duration_seconds": verified["duration_seconds"],
+        "ffprobe_verified": True,
         "cue_count": sub_info["cue_count"],
+        "subtitle_timing_mode": sub_info["timing_mode"],
         "has_hook": sub_info["has_hook"],
     }
+
+
+def verify_rendered_clip(mp4_path: Path, *, expect_audio: bool = True) -> dict[str, Any]:
+    """Validate rendered MP4 matches 1080x1920 H.264 (+ AAC when source has audio) via ffprobe."""
+    if not mp4_path.is_file() or mp4_path.stat().st_size <= 0:
+        raise RuntimeError("Exported MP4 file is missing or empty.")
+
+    meta = probe_video(mp4_path)
+    issues: list[str] = []
+    if meta.get("width") != OUT_WIDTH or meta.get("height") != OUT_HEIGHT:
+        issues.append(f"expected {OUT_WIDTH}x{OUT_HEIGHT}, got {meta.get('width')}x{meta.get('height')}")
+    if str(meta.get("video_codec") or "").lower() != "h264":
+        issues.append(f"expected video codec h264, got {meta.get('video_codec')}")
+    if expect_audio:
+        if not meta.get("has_audio"):
+            issues.append("expected AAC audio track, got no audio stream")
+        elif str(meta.get("audio_codec") or "").lower() != "aac":
+            issues.append(f"expected audio codec aac, got {meta.get('audio_codec')}")
+    dur = float(meta.get("duration_seconds") or 0.0)
+    if dur < 0.4:
+        issues.append(f"unexpected short duration ({dur:.2f}s)")
+
+    if issues:
+        raise RuntimeError("Export verification failed (" + "; ".join(issues) + ").")
+    return meta

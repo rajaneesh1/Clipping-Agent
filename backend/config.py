@@ -48,6 +48,7 @@ class Settings:
     thumbnails_dir: Path = field(init=False)
     chunks_dir: Path = field(init=False)
     clips_dir: Path = field(init=False)
+    sfx_dir: Path = field(init=False)
 
     # Video ingest & chunking limits (supports 4+ hour videos safely)
     max_upload_bytes: int = _env_int("CLIPAGENT_MAX_UPLOAD_MB", 12288, 10, 51200) * 1024 * 1024  # 12 GB default
@@ -77,6 +78,8 @@ class Settings:
     )
 
     allowed_video_extensions: tuple[str, ...] = (".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v")
+    allowed_sfx_extensions: tuple[str, ...] = (".wav", ".mp3", ".m4a", ".ogg", ".flac", ".aac")
+    max_sfx_bytes: int = 25 * 1024 * 1024  # 25 MB per licensed SFX file
     allowed_clip_durations: tuple[int, ...] = (15, 30, 45, 60)
 
     def __post_init__(self) -> None:
@@ -86,6 +89,7 @@ class Settings:
         object.__setattr__(self, "thumbnails_dir", self.data_dir / "thumbnails")
         object.__setattr__(self, "chunks_dir", self.data_dir / "chunks")
         object.__setattr__(self, "clips_dir", self.data_dir / "clips")
+        object.__setattr__(self, "sfx_dir", self.data_dir / "sfx")
 
     def ensure_directories(self) -> None:
         for directory in (
@@ -95,6 +99,7 @@ class Settings:
             self.thumbnails_dir,
             self.chunks_dir,
             self.clips_dir,
+            self.sfx_dir,
         ):
             directory.mkdir(parents=True, exist_ok=True)
 

@@ -9,24 +9,29 @@ import {
   Film,
   Loader2,
   Play,
+  Plus,
   RefreshCw,
   Scissors,
   Search,
   Trash2,
+  Volume2,
   X,
 } from 'lucide-react';
 import type {
   AppSettings,
   ClipItem,
   ClipRenderOptions,
+  ClipSoundEffect,
   JobItem,
   RenderLayout,
+  SoundEffectAsset,
   VideoItem,
 } from '../types/clipagent';
 import { formatBytes, formatDuration, formatTimecode } from '../utils/format';
 
 interface ClipsViewProps {
   clips: ClipItem[];
+  sfxAssets: SoundEffectAsset[];
   videos: VideoItem[];
   jobs: JobItem[];
   settings: AppSettings | null;
@@ -41,11 +46,21 @@ interface ClipsViewProps {
     patch: {
       title?: string;
       hook_text?: string;
+      hook_options?: string[];
       description?: string;
       hashtags?: string[];
+      transcript_excerpt?: string;
+      crop_x?: number | null;
+      sound_effects?: ClipSoundEffect[];
       status?: 'draft' | 'approved';
     }
   ) => Promise<void>;
+  onSuggestHooks: (
+    clipId: string,
+    transcriptExcerpt?: string
+  ) => Promise<{ hook_options: string[]; message: string }>;
+  onUploadSfx: (file: File, name?: string) => Promise<SoundEffectAsset>;
+  onDeleteSfx: (assetId: string) => Promise<void>;
   onDeleteClip: (clipId: string) => Promise<void>;
   onScheduleClip?: (clipId: string) => void;
 }
@@ -54,6 +69,7 @@ const DURATION_FILTERS = ['all', '15', '30', '45', '60'] as const;
 
 export function ClipsView({
   clips,
+  sfxAssets,
   videos,
   jobs,
   settings,
@@ -64,6 +80,9 @@ export function ClipsView({
   onRenderClip,
   onRenderBatch,
   onUpdateClip,
+  onSuggestHooks,
+  onUploadSfx,
+  onDeleteSfx,
   onDeleteClip,
   onScheduleClip,
 }: ClipsViewProps) {
@@ -76,16 +95,23 @@ export function ClipsView({
 
   const [editTitle, setEditTitle] = useState('');
   const [editHook, setEditHook] = useState('');
+  const [hookOptions, setHookOptions] = useState<string[]>([]);
+  const [suggestingHooks, setSuggestingHooks] = useState(false);
   const [editDescription, setEditDescription] = useState('');
   const [editTags, setEditTags] = useState('');
+  const [editTranscript, setEditTranscript] = useState('');
   const [saving, setSaving] = useState(false);
 
   const [renderLayout, setRenderLayout] = useState<RenderLayout>(
     settings?.render_layout || 'smart_crop'
   );
+  const [manualCropEnabled, setManualCropEnabled] = useState<boolean>(false);
+  const [cropX, setCropX] = useState<number>(0.5);
   const [burnSubtitles, setBurnSubtitles] = useState<boolean>(settings?.auto_subtitles ?? true);
   const [includeHook, setIncludeHook] = useState<boolean>(true);
   const [dynamicZoom, setDynamicZoom] = useState<boolean>(settings?.auto_zoom_effects ?? true);
+  const [placedSfx, setPlacedSfx] = useState<ClipSoundEffect[]>([]);
+  const [uploadingSfx, setUploadingSfx] = useState(false);
   const [submittingRenderId, setSubmittingRenderId] = useState<string | null>(null);
   const [batchSubmitting, setBatchSubmitting] = useState(false);
 
@@ -93,6 +119,8 @@ export function ClipsView({
   const [feedback, setFeedback] = useState<{ kind: 'info' | 'error'; text: string } | null>(null);
 
   const sourceVideoRef = useRef<HTMLVideoElement>(null);
+  const sfxInputRef = useRef<HTMLInputElement>(null);
+  const previewAudioRef = useRef<HTMLAudioElement | null>(null);
 
   const readyVideos = useMemo(() => videos.filter((v) => v.status === 'ready'), [videos]);
 
@@ -169,12 +197,18 @@ export function ClipsView({
     if (!selectedClip) return;
     setEditTitle(selectedClip.title);
     setEditHook(selectedClip.hook_text || '');
+    setHookOptions(selectedClip.hook_options || []);
     setEditDescription(selectedClip.description || '');
     setEditTags(selectedClip.hashtags.join(' '));
+    setEditTranscript(selectedClip.transcript_excerpt || '');
     setRenderLayout(selectedClip.render_layout || settings?.render_layout || 'smart_crop');
+    const hasManualCrop = typeof selectedClip.crop_x === 'number';
+    setManualCropEnabled(hasManualCrop);
+    setCropX(hasManualCrop ? selectedClip.crop_x! : 0.5);
     setBurnSubtitles(settings?.auto_subtitles ?? true);
     setDynamicZoom(settings?.auto_zoom_effects ?? true);
     setIncludeHook(true);
+    setPlacedSfx(Array.isArray(selectedClip.sound_effects) ? selectedClip.sound_effects : []);
     setPreviewMode(selectedClip.has_file ? 'rendered' : 'source');
     setFeedback(null);
     // Reset only when switching selected clip ID
@@ -235,8 +269,11 @@ export function ClipsView({
         hook_text: editHook.trim(),
         description: editDescription.trim(),
         hashtags: parsedTags,
+        transcript_excerpt: editTranscript.trim(),
+        crop_x: renderLayout === 'smart_crop' && manualCropEnabled ? cropX : null,
+        sound_effects: placedSfx,
       });
-      setFeedback({ kind: 'info', text: 'Clip metadata saved.' });
+      setFeedback({ kind: 'info', text: 'Clip metadata, subtitle text, and sound effects saved.' });
     } catch (err) {
       setFeedback({ kind: 'error', text: err instanceof Error ? err.message : 'Save failed.' });
     } finally {
@@ -249,11 +286,32 @@ export function ClipsView({
     setSubmittingRenderId(selectedClip.id);
     setFeedback(null);
     try {
+      const trimmedTranscript = editTranscript.trim();
+      const trimmedHook = editHook.trim();
+      const prePatch: {
+        transcript_excerpt?: string;
+        hook_text?: string;
+        sound_effects?: ClipSoundEffect[];
+      } = {};
+      if (trimmedTranscript !== (selectedClip.transcript_excerpt || '').trim()) {
+        prePatch.transcript_excerpt = trimmedTranscript;
+      }
+      if (trimmedHook !== (selectedClip.hook_text || '').trim()) {
+        prePatch.hook_text = trimmedHook;
+      }
+      if (JSON.stringify(placedSfx) !== JSON.stringify(selectedClip.sound_effects || [])) {
+        prePatch.sound_effects = placedSfx;
+      }
+      if (Object.keys(prePatch).length > 0) {
+        await onUpdateClip(selectedClip.id, prePatch);
+      }
       await onRenderClip(selectedClip.id, {
         layout: renderLayout,
+        crop_x: renderLayout === 'smart_crop' && manualCropEnabled ? cropX : null,
         burn_subtitles: burnSubtitles,
         include_hook: includeHook,
         dynamic_zoom: dynamicZoom,
+        sound_effects: placedSfx,
       });
       setFeedback({
         kind: 'info',
@@ -294,6 +352,89 @@ export function ClipsView({
       });
     } finally {
       setBatchSubmitting(false);
+    }
+  };
+
+  const handleSuggestHooksClick = async () => {
+    if (!selectedClip) return;
+    setSuggestingHooks(true);
+    setFeedback(null);
+    try {
+      const res = await onSuggestHooks(selectedClip.id, editTranscript.trim());
+      setHookOptions(res.hook_options);
+      if (res.hook_options.length > 0 && !editHook.trim()) {
+        setEditHook(res.hook_options[0]);
+      }
+      setFeedback({
+        kind: res.hook_options.length > 0 ? 'info' : 'error',
+        text: res.message,
+      });
+    } catch (err) {
+      setFeedback({
+        kind: 'error',
+        text: err instanceof Error ? err.message : 'Could not suggest hooks from transcript.',
+      });
+    } finally {
+      setSuggestingHooks(false);
+    }
+  };
+
+  const handleUploadSfxFile = async (file: File | undefined) => {
+    if (!file) return;
+    setUploadingSfx(true);
+    setFeedback(null);
+    try {
+      const asset = await onUploadSfx(file);
+      setFeedback({ kind: 'info', text: `Added sound effect "${asset.name}". Click + Place to add it on this clip.` });
+    } catch (err) {
+      setFeedback({
+        kind: 'error',
+        text: err instanceof Error ? err.message : 'Could not upload sound effect.',
+      });
+    } finally {
+      setUploadingSfx(false);
+      if (sfxInputRef.current) sfxInputRef.current.value = '';
+    }
+  };
+
+  const handlePreviewSfx = (assetId: string) => {
+    try {
+      if (previewAudioRef.current) {
+        previewAudioRef.current.pause();
+      }
+      const audio = new Audio(`/api/sfx/${encodeURIComponent(assetId)}/stream`);
+      previewAudioRef.current = audio;
+      void audio.play();
+    } catch {
+      setFeedback({ kind: 'error', text: 'Could not preview audio file in browser.' });
+    }
+  };
+
+  const handlePlaceSfx = (asset: SoundEffectAsset) => {
+    if (placedSfx.length >= 10) {
+      setFeedback({ kind: 'error', text: 'You can place up to 10 sound effects per clip.' });
+      return;
+    }
+    setPlacedSfx((prev) => [
+      ...prev,
+      {
+        asset_id: asset.id,
+        name: asset.name,
+        start_seconds: 0,
+        volume: 0.4,
+      },
+    ]);
+  };
+
+  const handleDeleteSfxAsset = async (asset: SoundEffectAsset) => {
+    try {
+      await onDeleteSfx(asset.id);
+      setPlacedSfx((prev) => prev.filter((item) => item.asset_id !== asset.id));
+    } catch (err) {
+      setFeedback({
+        kind: 'error',
+        text: err instanceof Error ? err.message : 'Could not delete sound effect.',
+      });
     }
   };
 
@@ -474,6 +615,7 @@ export function ClipsView({
                     <span aria-hidden="true">·</span>
                     <span className="font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
                       {selectedClip.resolution}
+                      {selectedClip.tracking_mode ? ` · ${selectedClip.tracking_mode.replace(/_/g, ' ')}` : ''}
                       {selectedClip.encoder_used ? ` (${selectedClip.encoder_used})` : ''}
                       {selectedClip.file_size_bytes ? ` · ${formatBytes(selectedClip.file_size_bytes)}` : ''}
                     </span>
@@ -561,14 +703,30 @@ export function ClipsView({
                     className="h-[460px] max-h-[60vh] aspect-[9/16] rounded-lg bg-black border border-slate-800"
                   />
                 ) : (
-                  <video
-                    ref={sourceVideoRef}
-                    key={`source-${selectedClip.video_id}-${selectedClip.id}`}
-                    controls
-                    preload="metadata"
-                    src={`/api/videos/${encodeURIComponent(selectedClip.video_id)}/stream`}
-                    className="w-full aspect-video rounded-md bg-black"
-                  />
+                  <div className="relative w-full aspect-video rounded-md overflow-hidden bg-black">
+                    <video
+                      ref={sourceVideoRef}
+                      key={`source-${selectedClip.video_id}-${selectedClip.id}`}
+                      controls
+                      preload="metadata"
+                      src={`/api/videos/${encodeURIComponent(selectedClip.video_id)}/stream`}
+                      className="w-full h-full object-contain bg-black"
+                    />
+                    {renderLayout === 'smart_crop' && (
+                      <div
+                        aria-hidden="true"
+                        className="pointer-events-none absolute inset-y-0 border-2 border-blue-400/90 shadow-[0_0_0_9999px_rgba(0,0,0,0.45)]"
+                        style={{
+                          width: '31.64%',
+                          left: `${(manualCropEnabled ? cropX : 0.5) * (100 - 31.64)}%`,
+                        }}
+                      >
+                        <div className="absolute top-1.5 left-1.5 right-1.5 text-center text-[10px] font-mono text-white/95 bg-black/60 rounded px-1 py-0.5 truncate">
+                          {manualCropEnabled ? `Manual ${Math.round(cropX * 100)}%` : 'Auto track'}
+                        </div>
+                      </div>
+                    )}
+                  </div>
                 )}
               </div>
 
@@ -654,7 +812,7 @@ export function ClipsView({
                         onChange={(e) => setIncludeHook(e.target.checked)}
                         className="h-3.5 w-3.5 accent-blue-600"
                       />
-                      3s Hook
+                      2s Hook
                     </label>
                     <label className="inline-flex items-center gap-1.5 cursor-pointer">
                       <input
@@ -667,6 +825,237 @@ export function ClipsView({
                       Zoom
                     </label>
                   </div>
+                </div>
+
+                {renderLayout === 'smart_crop' && (
+                  <div className="rounded-md border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#161920] p-3 space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span className="font-medium text-slate-700 dark:text-slate-300">
+                        Crop Framing
+                      </span>
+                      <div className="inline-flex items-center gap-1 rounded-md bg-slate-100 dark:bg-[#0F1115] p-0.5 border border-slate-200 dark:border-[#232732]">
+                        <button
+                          type="button"
+                          disabled={isSelectedRendering}
+                          onClick={() => setManualCropEnabled(false)}
+                          className={`px-2 py-0.5 rounded text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+                            !manualCropEnabled
+                              ? 'bg-blue-600 text-white'
+                              : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                          }`}
+                        >
+                          Auto track
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isSelectedRendering}
+                          onClick={() => setManualCropEnabled(true)}
+                          className={`px-2 py-0.5 rounded text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+                            manualCropEnabled
+                              ? 'bg-blue-600 text-white'
+                              : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                          }`}
+                        >
+                          Manual
+                        </button>
+                      </div>
+                    </div>
+
+                    {manualCropEnabled ? (
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+                          <span>Left</span>
+                          <span className="font-mono tabular-nums text-slate-800 dark:text-slate-200">
+                            {Math.round(cropX * 100)}%
+                          </span>
+                          <span>Right</span>
+                        </div>
+                        <input
+                          type="range"
+                          min={0}
+                          max={100}
+                          step={1}
+                          value={Math.round(cropX * 100)}
+                          disabled={isSelectedRendering}
+                          onChange={(e) => {
+                            setCropX(Number(e.target.value) / 100);
+                            if (previewMode === 'rendered') setPreviewMode('source');
+                          }}
+                          aria-label="Manual horizontal crop position"
+                          className="w-full accent-blue-600"
+                        />
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                          Blue frame on Source Segment previews the exact 9:16 slice exported.
+                        </p>
+                      </div>
+                    ) : (
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        Automatically tracks faces (with OpenCV) or main motion smoothly across the frame. Switch to Blur Fit for full-width scenes.
+                      </p>
+                    )}
+                  </div>
+                )}
+
+                {/* Licensed Local Sound Effects */}
+                <div className="rounded-md border border-slate-200 dark:border-[#232732] bg-white dark:bg-[#161920] p-3 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="inline-flex items-center gap-1.5 font-medium text-slate-700 dark:text-slate-300">
+                      <Volume2 className="h-3.5 w-3.5 text-slate-500" aria-hidden="true" />
+                      Sound Effects (licensed local audio)
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <input
+                        ref={sfxInputRef}
+                        type="file"
+                        accept=".wav,.mp3,.m4a,.ogg,.flac,.aac"
+                        className="sr-only"
+                        onChange={(e) => void handleUploadSfxFile(e.target.files?.[0])}
+                      />
+                      <button
+                        type="button"
+                        disabled={uploadingSfx || isSelectedRendering}
+                        onClick={() => sfxInputRef.current?.click()}
+                        className="inline-flex items-center gap-1 rounded border border-slate-300 dark:border-[#2A2F3D] px-2 py-0.5 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1F242E] disabled:opacity-50"
+                      >
+                        {uploadingSfx ? (
+                          <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                        ) : (
+                          <Plus className="h-3 w-3" aria-hidden="true" />
+                        )}
+                        Add audio
+                      </button>
+                    </div>
+                  </div>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Upload your own licensed WAV/MP3/M4A/OGG/FLAC/AAC files. Placed effects auto-duck underneath speech so voices stay clear.
+                  </p>
+
+                  {sfxAssets.length > 0 && (
+                    <div className="space-y-1 max-h-28 overflow-y-auto pr-1">
+                      {sfxAssets.map((asset) => (
+                        <div
+                          key={asset.id}
+                          className="flex items-center justify-between gap-2 rounded bg-slate-50 dark:bg-[#0F1115] px-2 py-1 text-[11px]"
+                        >
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <button
+                              type="button"
+                              aria-label={`Preview ${asset.name}`}
+                              onClick={() => handlePreviewSfx(asset.id)}
+                              className="p-0.5 rounded text-slate-600 dark:text-slate-300 hover:text-blue-600 dark:hover:text-blue-400 shrink-0"
+                            >
+                              <Play className="h-3 w-3" aria-hidden="true" />
+                            </button>
+                            <span className="truncate text-slate-800 dark:text-slate-200">{asset.name}</span>
+                            {asset.duration_seconds != null && (
+                              <span className="font-mono tabular-nums text-slate-400 shrink-0">
+                                {asset.duration_seconds.toFixed(1)}s
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              disabled={isSelectedRendering}
+                              onClick={() => handlePlaceSfx(asset)}
+                              className="px-1.5 py-0.5 rounded bg-blue-600 hover:bg-blue-700 text-white font-medium disabled:opacity-50"
+                            >
+                              + Place
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isSelectedRendering}
+                              aria-label={`Delete ${asset.name}`}
+                              onClick={() => void handleDeleteSfxAsset(asset)}
+                              className="p-0.5 rounded text-slate-400 hover:text-red-600 dark:hover:text-red-400 disabled:opacity-50"
+                            >
+                              <Trash2 className="h-3 w-3" aria-hidden="true" />
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {placedSfx.length > 0 && (
+                    <div className="space-y-2 pt-2 border-t border-slate-200 dark:border-[#232732]">
+                      <div className="text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                        On this clip timeline ({placedSfx.length})
+                      </div>
+                      {placedSfx.map((item, idx) => {
+                        const maxSec = Math.max(1, selectedClip.duration_seconds || 30);
+                        return (
+                          <div
+                            key={`${item.asset_id}-${idx}`}
+                            className="rounded border border-slate-200 dark:border-[#232732] bg-slate-50/70 dark:bg-[#0F1115] p-2 space-y-1.5 text-[11px]"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-medium text-slate-800 dark:text-slate-200 truncate">
+                                {item.name || item.asset_id}
+                              </span>
+                              <button
+                                type="button"
+                                disabled={isSelectedRendering}
+                                aria-label={`Remove sound effect ${item.name || item.asset_id}`}
+                                onClick={() => setPlacedSfx((prev) => prev.filter((_, i) => i !== idx))}
+                                className="text-slate-400 hover:text-red-600 dark:hover:text-red-400"
+                              >
+                                <X className="h-3 w-3" aria-hidden="true" />
+                              </button>
+                            </div>
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                              <label className="space-y-0.5">
+                                <div className="flex items-center justify-between text-slate-500 dark:text-slate-400">
+                                  <span>Start (s)</span>
+                                  <span className="font-mono tabular-nums text-slate-800 dark:text-slate-200">
+                                    {item.start_seconds.toFixed(1)}s
+                                  </span>
+                                </div>
+                                <input
+                                  type="range"
+                                  min={0}
+                                  max={Number(maxSec.toFixed(1))}
+                                  step={0.1}
+                                  value={Math.min(maxSec, item.start_seconds)}
+                                  disabled={isSelectedRendering}
+                                  onChange={(e) => {
+                                    const val = Number(e.target.value);
+                                    setPlacedSfx((prev) =>
+                                      prev.map((row, i) => (i === idx ? { ...row, start_seconds: val } : row))
+                                    );
+                                  }}
+                                  className="w-full accent-blue-600"
+                                />
+                              </label>
+                              <label className="space-y-0.5">
+                                <div className="flex items-center justify-between text-slate-500 dark:text-slate-400">
+                                  <span>Volume</span>
+                                  <span className="font-mono tabular-nums text-slate-800 dark:text-slate-200">
+                                    {Math.round(item.volume * 100)}%
+                                  </span>
+                                </div>
+                                <input
+                                  type="range"
+                                  min={0}
+                                  max={150}
+                                  step={5}
+                                  value={Math.round(item.volume * 100)}
+                                  disabled={isSelectedRendering}
+                                  onChange={(e) => {
+                                    const val = Number(e.target.value) / 100;
+                                    setPlacedSfx((prev) =>
+                                      prev.map((row, i) => (i === idx ? { ...row, volume: val } : row))
+                                    );
+                                  }}
+                                  className="w-full accent-blue-600"
+                                />
+                              </label>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
 
                 {isSelectedRendering && (
@@ -741,18 +1130,58 @@ export function ClipsView({
                   />
                 </label>
 
-                <label className="block space-y-1.5">
-                  <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
-                    Opening hook overlay
-                  </span>
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label
+                      htmlFor={`clip-hook-${selectedClip.id}`}
+                      className="text-xs font-medium text-slate-600 dark:text-slate-400"
+                    >
+                      Opening hook overlay (0–2s)
+                    </label>
+                    <button
+                      type="button"
+                      disabled={suggestingHooks}
+                      onClick={() => void handleSuggestHooksClick()}
+                      className="text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline disabled:opacity-50"
+                    >
+                      {suggestingHooks ? 'Suggesting...' : 'Suggest 3 from transcript'}
+                    </button>
+                  </div>
                   <input
+                    id={`clip-hook-${selectedClip.id}`}
                     type="text"
                     value={editHook}
                     onChange={(e) => setEditHook(e.target.value)}
-                    placeholder="Short punchy line shown in first 3 seconds"
+                    placeholder="Short line shown from 0 to 2 seconds (or pick an option below)"
                     className="w-full rounded-lg border border-slate-300 dark:border-[#2A2F3D] bg-white dark:bg-[#0F1115] px-3 py-2 text-sm text-slate-900 dark:text-slate-100"
                   />
-                </label>
+                  {hookOptions.length > 0 && (
+                    <div className="space-y-1.5">
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                        Pick a hook extracted from this clip’s transcript:
+                      </div>
+                      <div className="flex flex-col gap-1.5">
+                        {hookOptions.map((opt, i) => {
+                          const isChosen = editHook.trim().toLowerCase() === opt.trim().toLowerCase();
+                          return (
+                            <button
+                              key={`${i}-${opt}`}
+                              type="button"
+                              onClick={() => setEditHook(opt)}
+                              className={`text-left rounded-md border px-2.5 py-1.5 text-xs transition-colors ${
+                                isChosen
+                                  ? 'border-blue-600 dark:border-blue-500 bg-blue-50 dark:bg-blue-500/15 text-blue-800 dark:text-blue-200 font-medium'
+                                  : 'border-slate-200 dark:border-[#2A2F3D] bg-slate-50 dark:bg-[#0F1115] text-slate-700 dark:text-slate-300 hover:border-slate-400 dark:hover:border-slate-500'
+                              }`}
+                            >
+                              {i + 1}. {opt}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </div>
 
                 <label className="block space-y-1.5">
                   <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
@@ -779,16 +1208,32 @@ export function ClipsView({
                   />
                 </label>
 
-                {selectedClip.transcript_excerpt && (
-                  <div className="rounded-lg border border-slate-200 dark:border-[#232732] bg-slate-50 dark:bg-[#0F1115] p-3">
-                    <div className="text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                      Transcript Excerpt (Hinglish)
-                    </div>
-                    <p className="text-xs text-slate-700 dark:text-slate-300 leading-relaxed max-h-24 overflow-y-auto">
-                      {selectedClip.transcript_excerpt}
-                    </p>
+                <label className="block space-y-1.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
+                      Subtitle text (burned inside safe area)
+                    </span>
+                    <span className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                      {selectedClip.transcript_words && selectedClip.transcript_words.length > 0
+                        ? `Word-synced · ${selectedClip.transcript_words.length} words`
+                        : editTranscript.trim()
+                          ? 'Estimated timing (run faster-whisper for exact sync)'
+                          : 'No captions yet'}
+                    </span>
                   </div>
-                )}
+                  <textarea
+                    rows={3}
+                    value={editTranscript}
+                    onChange={(e) => setEditTranscript(e.target.value)}
+                    placeholder="Edit or paste subtitle text to burn into the exported 9:16 clip..."
+                    className="w-full rounded-lg border border-slate-300 dark:border-[#2A2F3D] bg-white dark:bg-[#0F1115] px-3 py-2 text-xs text-slate-900 dark:text-slate-100 leading-relaxed"
+                  />
+                  {selectedClip.transcript_words && selectedClip.transcript_words.length > 0 && (
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Keep the same word count when fixing spelling to preserve exact per-word highlight timing.
+                    </p>
+                  )}
+                </label>
 
                 <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-200 dark:border-[#232732]">
                   <button

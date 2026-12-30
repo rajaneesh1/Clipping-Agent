@@ -94,7 +94,8 @@ def score_candidates_with_ollama(
             "Score each candidate clip window from 0 to 100 and write engaging YouTube Shorts / Instagram Reels metadata.\n"
             "Respond strictly as JSON with a top-level key 'clips' containing an array of objects with these exact keys:\n"
             "window_index (int), engagement_score (0-100), hook_strength (0-100), payoff_clarity (0-100), "
-            "title (concise max 65 chars), hook_text (short opening overlay line max 9 words), "
+            "title (concise max 65 chars), hook_text (short 2s opening overlay line max 9 words strictly grounded in the transcript), "
+            "hook_options (array of 3 distinct 2s hook lines max 9 words each that match what the transcript actually says — do not invent claims), "
             "description (1-2 engaging sentences), hashtags (array of 3-5 lowercase hashtags without spaces), "
             "reason (brief 1 sentence why viewers will stay).\n\n"
             f"Candidates:\n{json.dumps(compact_items, ensure_ascii=False)}"
@@ -142,12 +143,20 @@ def score_candidates_with_ollama(
             else:
                 clean_tags = []
 
+            raw_hook_options = item.get("hook_options", [])
+            clean_hook_options = [
+                str(h).strip()[:120]
+                for h in (raw_hook_options if isinstance(raw_hook_options, list) else [])
+                if str(h).strip()
+            ][:3]
+
             results[w_idx] = {
                 "engagement_score": max(0.0, min(100.0, float(item.get("engagement_score", 60.0)))),
                 "hook_strength": max(0.0, min(100.0, float(item.get("hook_strength", 60.0)))),
                 "payoff_clarity": max(0.0, min(100.0, float(item.get("payoff_clarity", 60.0)))),
                 "title": str(item.get("title") or "").strip()[:120],
                 "hook_text": str(item.get("hook_text") or "").strip()[:120],
+                "hook_options": clean_hook_options,
                 "description": str(item.get("description") or "").strip()[:500],
                 "hashtags": clean_tags,
                 "reason": str(item.get("reason") or "").strip()[:280],

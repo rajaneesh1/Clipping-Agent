@@ -123,6 +123,15 @@ def validate_video_extension(filename: str) -> str:
     return ext
 
 
+def validate_sfx_extension(filename: str) -> str:
+    """Verify the uploaded sound-effect filename has an allowed audio extension."""
+    ext = Path(filename or "").suffix.lower()
+    if ext not in settings.allowed_sfx_extensions:
+        allowed = ", ".join(settings.allowed_sfx_extensions)
+        raise ValidationError(f"Unsupported audio format '{ext or 'unknown'}'. Allowed: {allowed}.")
+    return ext
+
+
 def validate_identifier(identifier: str, label: str = "ID") -> str:
     """Validate opaque record identifiers before path or DB use."""
     if not identifier or not UUID_LIKE_RE.match(identifier):

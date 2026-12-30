@@ -47,7 +47,7 @@ class SubtitleGenerationTests(unittest.TestCase):
         self.assertIn("PlayResY: 1920", ass)
         self.assertIn("Style: Caption,", ass)
         self.assertIn("Style: Hook,", ass)
-        self.assertIn("Dialogue: 2,0:00:00.00,0:00:03.00,Hook", ass)
+        self.assertIn("Dialogue: 2,0:00:00.00,0:00:02.00,Hook", ass)
         self.assertNotIn("{\\c&H0000FF&}", ass)
         self.assertNotIn("{\\b1}", ass)
 

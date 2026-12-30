@@ -1,17 +1,24 @@
-"""SRT and ASS subtitle generator with Shorts/Reels safe margins and opening hooks.
+"""SRT and ASS subtitle generator with word-level timestamps, safe margins, and active-word highlight.
 
 Produces:
 - Clean .srt captions for sidecar download
-- Styled .ass script (1080x1920 PlayRes) with bold white outlined captions at the
-  bottom safe zone and optional punchy opening hook overlay for the first 3 seconds.
+- Styled .ass script (1080x1920 PlayRes) with large bold white outlined captions strictly
+  inside the Shorts/Reels safe area (MarginL=100, MarginR=140, MarginV=380), active-word
+  highlight when faster-whisper word timestamps are available, and optional opening hook overlay.
 """
 
 from __future__ import annotations
 
-import math
 import re
 from pathlib import Path
 from typing import Any
+
+
+# Shorts / Reels safe zone constants (1080x1920 canvas)
+SAFE_MARGIN_LEFT = 100
+SAFE_MARGIN_RIGHT = 140
+SAFE_MARGIN_BOTTOM = 380
+CAPTION_FONT_SIZE = 78
 
 
 def _srt_timestamp(seconds: float) -> str:
@@ -39,10 +46,73 @@ def _escape_ass_text(raw: str) -> str:
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
+def normalize_word_timestamps(
+    raw_words: list[dict[str, Any]] | None,
+    duration_seconds: float,
+) -> list[dict[str, Any]]:
+    """Sanitize and clamp clip-relative word timestamps."""
+    if not raw_words or duration_seconds <= 0.1:
+        return []
+    cleaned: list[dict[str, Any]] = []
+    for item in raw_words:
+        if not isinstance(item, dict):
+            continue
+        token = _escape_ass_text(str(item.get("word") or ""))
+        if not token:
+            continue
+        try:
+            start = max(0.0, float(item["start"]))
+            end = min(duration_seconds, float(item["end"]))
+        except (KeyError, TypeError, ValueError):
+            continue
+        if end <= start:
+            continue
+        cleaned.append({"word": token, "start": round(start, 3), "end": round(end, 3)})
+    cleaned.sort(key=lambda w: (w["start"], w["end"]))
+    return cleaned[:600]
+
+
+def _group_words_into_cues(
+    words: list[dict[str, Any]],
+    max_words_per_cue: int = 4,
+    max_gap_seconds: float = 0.65,
+) -> list[dict[str, Any]]:
+    """Group timed words into punchy 3-4 word vertical caption cues, breaking on pauses/punctuation."""
+    cues: list[dict[str, Any]] = []
+    bucket: list[dict[str, Any]] = []
+
+    def flush() -> None:
+        if not bucket:
+            return
+        cues.append(
+            {
+                "index": len(cues) + 1,
+                "start": round(bucket[0]["start"], 3),
+                "end": round(bucket[-1]["end"], 3),
+                "text": " ".join(w["word"] for w in bucket),
+                "words": list(bucket),
+            }
+        )
+        bucket.clear()
+
+    for word in words:
+        if bucket:
+            gap = word["start"] - bucket[-1]["end"]
+            if gap >= max_gap_seconds or len(bucket) >= max_words_per_cue:
+                flush()
+        bucket.append(word)
+        if bucket[-1]["word"].endswith((".", "?", "!")):
+            flush()
+    flush()
+    return cues
+
+
 def split_text_into_caption_cues(
     text: str,
     duration_seconds: float,
-    max_words_per_cue: int = 5,
+    max_words_per_cue: int = 4,
+    span_start: float = 0.0,
+    span_end: float | None = None,
 ) -> list[dict[str, Any]]:
     """Distribute transcript text evenly into punchy short-form caption cues."""
     cleaned = _escape_ass_text(text)
@@ -53,22 +123,25 @@ def split_text_into_caption_cues(
     if not words:
         return []
 
-    # Group into short 3-5 word chunks ideal for vertical 9:16 viewing
+    start_bound = max(0.0, min(span_start, duration_seconds - 0.1))
+    end_bound = duration_seconds if span_end is None else max(start_bound + 0.3, min(duration_seconds, span_end))
+
+    # Group into short 3-4 word chunks ideal for vertical 9:16 viewing
     chunks: list[str] = []
     for i in range(0, len(words), max_words_per_cue):
         chunks.append(" ".join(words[i : i + max_words_per_cue]))
 
     total_chars = max(1, sum(len(c) for c in chunks))
     cues: list[dict[str, Any]] = []
-    cursor = 0.0
-    usable_dur = max(0.5, duration_seconds - 0.1)
+    cursor = start_bound
+    usable_dur = max(0.3, end_bound - start_bound)
 
     for idx, chunk in enumerate(chunks):
         weight = len(chunk) / total_chars
-        cue_dur = max(0.55, usable_dur * weight)
-        end = min(duration_seconds, cursor + cue_dur)
+        cue_dur = max(0.35, usable_dur * weight)
+        end = min(end_bound, cursor + cue_dur)
         if idx == len(chunks) - 1:
-            end = duration_seconds
+            end = end_bound
         if end <= cursor:
             continue
         cues.append(
@@ -77,11 +150,58 @@ def split_text_into_caption_cues(
                 "start": round(cursor, 3),
                 "end": round(end, 3),
                 "text": chunk,
+                "words": [],
             }
         )
         cursor = end
 
     return cues
+
+
+def build_caption_cues(
+    transcript_excerpt: str,
+    duration_seconds: float,
+    *,
+    word_timestamps: list[dict[str, Any]] | None = None,
+    max_words_per_cue: int = 4,
+) -> tuple[list[dict[str, Any]], str]:
+    """Build caption cues using real word timestamps when available, reconciling user edits cleanly.
+
+    Returns (cues, timing_mode) where timing_mode is 'word_timestamps' | 'estimated' | 'none'.
+    """
+    cleaned_text = _escape_ass_text(transcript_excerpt)
+    edited_words = cleaned_text.split() if cleaned_text else []
+    timed_words = normalize_word_timestamps(word_timestamps, duration_seconds)
+
+    if timed_words:
+        if not edited_words:
+            # User cleared subtitle text -> disable captions
+            return [], "none"
+        if len(edited_words) == len(timed_words):
+            # User fixed spelling/casing/punctuation while keeping word count -> keep exact Whisper timestamps!
+            aligned = [
+                {"word": edited_words[i], "start": timed_words[i]["start"], "end": timed_words[i]["end"]}
+                for i in range(len(timed_words))
+            ]
+            return _group_words_into_cues(aligned, max_words_per_cue=max_words_per_cue), "word_timestamps"
+        # User added/removed words -> preserve the spoken [first.start .. last.end] window from Whisper
+        return (
+            split_text_into_caption_cues(
+                cleaned_text,
+                duration_seconds,
+                max_words_per_cue=max_words_per_cue,
+                span_start=timed_words[0]["start"],
+                span_end=timed_words[-1]["end"],
+            ),
+            "estimated",
+        )
+
+    if not edited_words:
+        return [], "none"
+    return (
+        split_text_into_caption_cues(cleaned_text, duration_seconds, max_words_per_cue=max_words_per_cue),
+        "estimated",
+    )
 
 
 def build_srt_content(cues: list[dict[str, Any]]) -> str:
@@ -104,9 +224,9 @@ def build_ass_content(
     duration_seconds: float = 30.0,
     font_name: str = "DejaVu Sans",
 ) -> str:
-    """Build 1080x1920 ASS script with bold white captions & optional top opening hook."""
+    """Build 1080x1920 ASS script with large safe-area captions, active-word highlight & optional hook."""
     # Colors in ASS use &HAABBGGRR& format
-    # White primary, black outline, translucent dark shadow
+    # Caption: crisp bold white (&H00FFFFFF), active word yellow (&H0000E5FF), black outline (&H00000000)
     header = f"""[Script Info]
 Title: ClipAgent AI Subtitles
 ScriptType: v4.00+
@@ -117,8 +237,8 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Caption,{font_name},64,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0.5,0,1,5,2,2,80,80,280,1
-Style: Hook,{font_name},68,&H00FFFFFF,&H0000FFFF,&H00121212,&HB0000000,-1,0,0,0,100,100,0.5,0,3,18,0,8,90,90,230,1
+Style: Caption,{font_name},{CAPTION_FONT_SIZE},&H00FFFFFF,&H0000E5FF,&H00000000,&H90000000,-1,0,0,0,100,100,0.5,0,1,6,3,2,{SAFE_MARGIN_LEFT},{SAFE_MARGIN_RIGHT},{SAFE_MARGIN_BOTTOM},1
+Style: Hook,{font_name},68,&H00FFFFFF,&H0000FFFF,&H00121212,&HB0000000,-1,0,0,0,100,100,0.5,0,3,18,0,8,90,110,240,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -127,18 +247,44 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
     if hook_text and _escape_ass_text(hook_text):
         safe_hook = _escape_ass_text(hook_text)
-        hook_end = min(max(1.8, duration_seconds), 3.0)
+        hook_end = min(max(0.5, duration_seconds), 2.0)
         lines.append(
             f"Dialogue: 2,{_ass_timestamp(0.0)},{_ass_timestamp(hook_end)},Hook,,0,0,0,,{safe_hook}\n"
         )
 
     for cue in cues:
-        safe_text = _escape_ass_text(cue["text"])
-        if not safe_text:
-            continue
-        lines.append(
-            f"Dialogue: 1,{_ass_timestamp(cue['start'])},{_ass_timestamp(cue['end'])},Caption,,0,0,0,,{safe_text}\n"
-        )
+        cue_words = cue.get("words") or []
+        if cue_words:
+            # Emit per-word active highlight events inside the cue's exact spoken window
+            for active_idx, active_w in enumerate(cue_words):
+                ev_start = active_w["start"]
+                ev_end = (
+                    cue_words[active_idx + 1]["start"]
+                    if active_idx + 1 < len(cue_words) and cue_words[active_idx + 1]["start"] > ev_start
+                    else active_w["end"]
+                )
+                if ev_end <= ev_start:
+                    continue
+                rendered_tokens: list[str] = []
+                for j, w in enumerate(cue_words):
+                    safe_tok = _escape_ass_text(w["word"])
+                    if not safe_tok:
+                        continue
+                    if j == active_idx:
+                        rendered_tokens.append(r"{\c&H0000E5FF&}" + safe_tok + r"{\c&H00FFFFFF&}")
+                    else:
+                        rendered_tokens.append(safe_tok)
+                if rendered_tokens:
+                    lines.append(
+                        f"Dialogue: 1,{_ass_timestamp(ev_start)},{_ass_timestamp(ev_end)},Caption,,0,0,0,,{' '.join(rendered_tokens)}\n"
+                    )
+        else:
+            safe_text = _escape_ass_text(cue["text"])
+            if not safe_text:
+                continue
+            lines.append(
+                f"Dialogue: 1,{_ass_timestamp(cue['start'])},{_ass_timestamp(cue['end'])},Caption,,0,0,0,,{safe_text}\n"
+            )
 
     return "".join(lines)
 
@@ -149,13 +295,21 @@ def write_clip_subtitles(
     clip_id: str,
     transcript_excerpt: str,
     duration_seconds: float,
+    word_timestamps: list[dict[str, Any]] | None = None,
     hook_text: str | None = None,
     burn_subtitles: bool = True,
     include_hook: bool = True,
 ) -> dict[str, Any]:
     """Generate .srt and .ass files on disk for a clip."""
     output_dir.mkdir(parents=True, exist_ok=True)
-    cues = split_text_into_caption_cues(transcript_excerpt, duration_seconds) if burn_subtitles else []
+    if burn_subtitles:
+        cues, timing_mode = build_caption_cues(
+            transcript_excerpt,
+            duration_seconds,
+            word_timestamps=word_timestamps,
+        )
+    else:
+        cues, timing_mode = [], "none"
 
     srt_path: Path | None = None
     if cues:
@@ -179,6 +333,7 @@ def write_clip_subtitles(
         "srt_path": srt_path,
         "ass_path": ass_path,
         "cue_count": len(cues),
+        "timing_mode": timing_mode,
         "has_hook": has_hook,
     }
 

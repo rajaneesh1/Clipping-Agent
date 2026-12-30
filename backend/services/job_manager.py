@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 import threading
 from pathlib import Path
 from typing import Any, AsyncIterator
@@ -13,6 +14,7 @@ from ..database import (
     get_all_settings,
     get_clip,
     get_job,
+    get_sfx_asset,
     get_video,
     log_error,
     replace_video_clips,
@@ -21,6 +23,7 @@ from ..database import (
     update_video,
     utc_now_iso,
 )
+from ..validators import resolve_confined_path
 from .ffprobe_service import extract_audio_chunks, extract_thumbnail, probe_video
 from .highlight_pipeline import run_highlight_detection
 from .render_service import render_clip_to_vertical_mp4
@@ -170,27 +173,57 @@ class JobManager:
 
                 opts = job.get("metadata") or {}
                 layout = str(opts.get("layout") or app_settings.get("render_layout") or "smart_crop")
+                raw_crop_x = opts.get("crop_x", clip.get("crop_x"))
+                crop_x_override = float(raw_crop_x) if raw_crop_x is not None else None
                 burn_subtitles = bool(opts.get("burn_subtitles", app_settings.get("auto_subtitles", True)))
                 include_hook = bool(opts.get("include_hook", True))
                 dynamic_zoom = bool(opts.get("dynamic_zoom", app_settings.get("auto_zoom_effects", True)))
                 hardware_mode = str(app_settings.get("hardware_mode") or "nvidia_cuda")
 
-                update_clip(clip_id, status="rendering", render_error=None, render_layout=layout)
+                update_clip(
+                    clip_id,
+                    status="rendering",
+                    render_error=None,
+                    render_layout=layout,
+                    crop_x=crop_x_override,
+                )
 
                 def _on_render(pct: float, msg: str) -> None:
                     update_job(job_id, stage="Rendering 9:16 MP4", progress_percent=pct, detail_message=msg)
+
+                raw_sfx = opts.get("sound_effects", clip.get("sound_effects") or [])
+                resolved_sfx: list[dict[str, Any]] = []
+                for entry in raw_sfx if isinstance(raw_sfx, list) else []:
+                    if not isinstance(entry, dict):
+                        continue
+                    asset_id = str(entry.get("asset_id") or "")
+                    asset = get_sfx_asset(asset_id)
+                    if not asset:
+                        raise RuntimeError(f"Sound effect asset '{asset_id}' not found. Re-upload or remove it from the clip timeline.")
+                    safe_sfx_path = resolve_confined_path(settings.sfx_dir, asset["file_path"])
+                    resolved_sfx.append(
+                        {
+                            "asset_id": asset_id,
+                            "name": asset["name"],
+                            "file_path": str(safe_sfx_path),
+                            "start_seconds": float(entry.get("start_seconds") or 0.0),
+                            "volume": float(entry.get("volume", 0.4)),
+                        }
+                    )
 
                 try:
                     rendered = render_clip_to_vertical_mp4(
                         source_path=Path(source_path_str),
                         clip=clip,
                         layout=layout,
+                        crop_x_override=crop_x_override,
                         burn_subtitles=burn_subtitles,
                         include_hook=include_hook,
                         dynamic_zoom=dynamic_zoom,
                         hardware_mode=hardware_mode,
                         ffmpeg_threads=ffmpeg_threads,
                         has_audio=bool(video.get("has_audio")),
+                        sound_effects=resolved_sfx,
                         on_progress=_on_render,
                         should_cancel=lambda: self._is_cancelled(job_id),
                     )
@@ -205,18 +238,25 @@ class JobManager:
                     thumbnail_path=rendered["thumbnail_path"],
                     subtitle_path=rendered["subtitle_path"],
                     render_layout=rendered["render_layout"],
+                    tracking_mode=rendered["tracking_mode"],
                     encoder_used=rendered["encoder_used"],
                     resolution=rendered["resolution"],
                     file_size_bytes=rendered["file_size_bytes"],
                     rendered_at=utc_now_iso(),
                     render_error=None,
                 )
+                sfx_note = f", {rendered.get('sfx_count', 0)} SFX" if rendered.get("sfx_count") else ""
                 update_job(
                     job_id,
                     status="completed",
                     stage="Clip Exported",
                     progress_percent=100,
-                    detail_message=f"Exported {rendered['resolution']} MP4 via {rendered['encoder_used']} (watermark-free).",
+                    detail_message=(
+                        f"Exported {rendered['resolution']} {rendered.get('video_codec', 'h264')}"
+                        f"{'/' + str(rendered['audio_codec']) if rendered.get('audio_codec') else ''} MP4 "
+                        f"via {rendered['encoder_used']} ({rendered['tracking_mode']}, "
+                        f"subs: {rendered.get('subtitle_timing_mode', 'none')}{sfx_note}, watermark-free, ffprobe verified)."
+                    ),
                     completed_at=utc_now_iso(),
                 )
                 return
@@ -365,6 +405,11 @@ class JobManager:
         except Exception as exc:
             message = str(exc) or "Unexpected processing error."
             current_job = get_job(job_id) or {}
+            print(
+                f"[ClipAgent ERROR] {job.get('job_type')} ({job_id}) [{current_job.get('stage', 'Processing')}]: {message}",
+                file=sys.stderr,
+                flush=True,
+            )
             log_error(
                 stage=current_job.get("stage", "Processing"),
                 message=message,

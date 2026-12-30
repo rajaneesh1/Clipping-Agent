@@ -3,9 +3,11 @@ import type {
   ClipDuration,
   ClipItem,
   ClipRenderOptions,
+  ClipSoundEffect,
   JobItem,
   PublishingOverview,
   PublishScheduleItem,
+  SoundEffectAsset,
   StorageBreakdown,
   SystemCapabilities,
   VideoItem,
@@ -196,8 +198,12 @@ export const api = {
     patch: {
       title?: string;
       hook_text?: string;
+      hook_options?: string[];
       description?: string;
       hashtags?: string[];
+      transcript_excerpt?: string;
+      crop_x?: number | null;
+      sound_effects?: ClipSoundEffect[];
       status?: 'draft' | 'approved';
     }
   ): Promise<{ clip: ClipItem }> {
@@ -205,6 +211,21 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify(patch),
     });
+  },
+
+  suggestHooks(
+    clipId: string,
+    transcriptExcerpt?: string
+  ): Promise<{ clip_id: string; hook_options: string[]; message: string }> {
+    return requestJson<{ clip_id: string; hook_options: string[]; message: string }>(
+      `/api/clips/${encodeURIComponent(clipId)}/suggest-hooks`,
+      {
+        method: 'POST',
+        body: JSON.stringify(
+          transcriptExcerpt !== undefined ? { transcript_excerpt: transcriptExcerpt } : {}
+        ),
+      }
+    );
   },
 
   deleteClip(clipId: string): Promise<{ deleted: boolean; id: string }> {
@@ -237,6 +258,27 @@ export const api = {
         method: 'POST',
         body: JSON.stringify(opts || {}),
       }
+    );
+  },
+
+  listSfx(): Promise<{ sfx: SoundEffectAsset[] }> {
+    return requestJson<{ sfx: SoundEffectAsset[] }>('/api/sfx');
+  },
+
+  uploadSfx(file: File, name?: string): Promise<{ sfx: SoundEffectAsset }> {
+    const formData = new FormData();
+    formData.append('file', file);
+    if (name?.trim()) formData.append('name', name.trim());
+    return requestJson<{ sfx: SoundEffectAsset }>('/api/sfx/upload', {
+      method: 'POST',
+      body: formData,
+    });
+  },
+
+  deleteSfx(assetId: string): Promise<{ deleted: boolean; id: string }> {
+    return requestJson<{ deleted: boolean; id: string }>(
+      `/api/sfx/${encodeURIComponent(assetId)}`,
+      { method: 'DELETE' }
     );
   },
 

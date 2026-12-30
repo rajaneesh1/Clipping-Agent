@@ -138,14 +138,13 @@ def transcribe_chunks(
                 text = (seg.text or "").strip()
                 if not text:
                     continue
-                words = [
-                    {
-                        "word": w.word,
-                        "start": round(offset + float(w.start), 2),
-                        "end": round(offset + float(w.end), 2),
-                    }
-                    for w in (getattr(seg, "words", None) or [])
-                ]
+                words = []
+                for w in (getattr(seg, "words", None) or []):
+                    token = str(getattr(w, "word", "") or "").strip()
+                    w_start = round(offset + float(w.start), 3)
+                    w_end = round(offset + float(w.end), 3)
+                    if token and w_end > w_start:
+                        words.append({"word": token, "start": w_start, "end": w_end})
                 all_segments.append(
                     {
                         "start_seconds": round(offset + float(seg.start), 2),

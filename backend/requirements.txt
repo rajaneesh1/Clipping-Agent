@@ -10,11 +10,13 @@ psutil>=6.0.0,<7.0.0
 # Automated testing
 pytest>=8.3.0,<9.0.0
 
+# Local smart-crop face tracking (optional; FFmpeg motion tracking works without it):
+opencv-python-headless>=4.10.0
+
 # ---------------------------------------------------------------------------
 # Phase 3 (Optional local AI highlight detection — install when ready):
 # faster-whisper>=1.0.3
 # numpy>=1.26.0
-# opencv-python-headless>=4.10.0
 #
 # Phase 5 (Optional official YouTube Shorts & Instagram Reels OAuth):
 # google-api-python-client>=2.140.0

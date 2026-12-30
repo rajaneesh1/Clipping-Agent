@@ -83,6 +83,7 @@ CREATE TABLE IF NOT EXISTS clips (
     video_id TEXT NOT NULL,
     title TEXT NOT NULL,
     hook_text TEXT,
+    hook_options_json TEXT NOT NULL DEFAULT '[]',
     description TEXT,
     hashtags_json TEXT NOT NULL DEFAULT '[]',
     start_seconds REAL NOT NULL,
@@ -92,6 +93,7 @@ CREATE TABLE IF NOT EXISTS clips (
     reason TEXT,
     score_breakdown_json TEXT NOT NULL DEFAULT '{}',
     transcript_excerpt TEXT,
+    transcript_words_json TEXT NOT NULL DEFAULT '[]',
     analysis_engine TEXT,
     content_style TEXT,
     language_mode TEXT,
@@ -99,6 +101,9 @@ CREATE TABLE IF NOT EXISTS clips (
     thumbnail_path TEXT,
     subtitle_path TEXT,
     render_layout TEXT DEFAULT 'smart_crop',
+    crop_x REAL,
+    tracking_mode TEXT,
+    sound_effects_json TEXT NOT NULL DEFAULT '[]',
     encoder_used TEXT,
     resolution TEXT,
     file_size_bytes INTEGER,
@@ -152,6 +157,16 @@ CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value_json TEXT NOT NULL,
     updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sound_effects (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    original_filename TEXT NOT NULL,
+    file_path TEXT NOT NULL,
+    duration_seconds REAL,
+    file_size_bytes INTEGER NOT NULL,
+    created_at TEXT NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_jobs_video_id ON jobs(video_id);
@@ -210,14 +225,19 @@ def init_db() -> None:
             row["name"] for row in conn.execute("PRAGMA table_info(clips)").fetchall()
         }
         migrations = [
+            ("hook_options_json", "TEXT NOT NULL DEFAULT '[]'"),
             ("reason", "TEXT"),
             ("score_breakdown_json", "TEXT NOT NULL DEFAULT '{}'"),
             ("transcript_excerpt", "TEXT"),
+            ("transcript_words_json", "TEXT NOT NULL DEFAULT '[]'"),
             ("analysis_engine", "TEXT"),
             ("content_style", "TEXT"),
             ("language_mode", "TEXT"),
             ("subtitle_path", "TEXT"),
             ("render_layout", "TEXT DEFAULT 'smart_crop'"),
+            ("crop_x", "REAL"),
+            ("tracking_mode", "TEXT"),
+            ("sound_effects_json", "TEXT NOT NULL DEFAULT '[]'"),
             ("encoder_used", "TEXT"),
             ("resolution", "TEXT"),
             ("file_size_bytes", "INTEGER"),
@@ -555,6 +575,21 @@ def _row_to_clip(row: sqlite3.Row | None) -> dict[str, Any] | None:
         item["score_breakdown"] = json.loads(item.pop("score_breakdown_json", "{}") or "{}")
     except json.JSONDecodeError:
         item["score_breakdown"] = {}
+    try:
+        raw_words = json.loads(item.pop("transcript_words_json", "[]") or "[]")
+        item["transcript_words"] = raw_words if isinstance(raw_words, list) else []
+    except json.JSONDecodeError:
+        item["transcript_words"] = []
+    try:
+        raw_hooks = json.loads(item.pop("hook_options_json", "[]") or "[]")
+        item["hook_options"] = [str(h) for h in raw_hooks if str(h).strip()][:3] if isinstance(raw_hooks, list) else []
+    except json.JSONDecodeError:
+        item["hook_options"] = []
+    try:
+        raw_sfx = json.loads(item.pop("sound_effects_json", "[]") or "[]")
+        item["sound_effects"] = raw_sfx if isinstance(raw_sfx, list) else []
+    except json.JSONDecodeError:
+        item["sound_effects"] = []
     item["has_file"] = bool(item.get("file_path") and Path(item["file_path"]).exists())
     item["has_thumbnail"] = bool(item.get("thumbnail_path") and Path(item["thumbnail_path"]).exists())
     item["has_subtitles"] = bool(item.get("subtitle_path") and Path(item["subtitle_path"]).exists())
@@ -636,18 +671,19 @@ def replace_video_clips(
             conn.execute(
                 """
                 INSERT INTO clips (
-                    id, video_id, title, hook_text, description, hashtags_json,
+                    id, video_id, title, hook_text, hook_options_json, description, hashtags_json,
                     start_seconds, end_seconds, duration_seconds, engagement_score,
-                    reason, score_breakdown_json, transcript_excerpt,
+                    reason, score_breakdown_json, transcript_excerpt, transcript_words_json,
                     analysis_engine, content_style, language_mode, status,
                     created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?)
                 """,
                 (
                     cid,
                     video_id,
                     str(cand.get("title") or "Highlight Clip")[:180],
                     cand.get("hook_text"),
+                    json.dumps(cand.get("hook_options") or []),
                     cand.get("description"),
                     json.dumps(cand.get("hashtags") or []),
                     float(cand["start_seconds"]),
@@ -657,6 +693,7 @@ def replace_video_clips(
                     cand.get("reason"),
                     json.dumps(cand.get("score_breakdown") or {}),
                     cand.get("transcript_excerpt") or "",
+                    json.dumps(cand.get("transcript_words") or []),
                     analysis_engine,
                     content_style,
                     language_mode,
@@ -671,13 +708,19 @@ ALLOWED_CLIP_COLUMNS = frozenset(
     {
         "title",
         "hook_text",
+        "hook_options_json",
         "description",
         "hashtags_json",
+        "transcript_excerpt",
+        "transcript_words_json",
         "status",
         "file_path",
         "thumbnail_path",
         "subtitle_path",
         "render_layout",
+        "crop_x",
+        "tracking_mode",
+        "sound_effects_json",
         "encoder_used",
         "resolution",
         "file_size_bytes",
@@ -690,6 +733,12 @@ ALLOWED_CLIP_COLUMNS = frozenset(
 def update_clip(clip_id: str, **fields: Any) -> dict[str, Any] | None:
     if "hashtags" in fields:
         fields["hashtags_json"] = json.dumps(fields.pop("hashtags"))
+    if "hook_options" in fields:
+        fields["hook_options_json"] = json.dumps(fields.pop("hook_options"))
+    if "transcript_words" in fields:
+        fields["transcript_words_json"] = json.dumps(fields.pop("transcript_words"))
+    if "sound_effects" in fields:
+        fields["sound_effects_json"] = json.dumps(fields.pop("sound_effects"))
     assignments: list[str] = []
     params: list[Any] = []
     for col, val in fields.items():
@@ -917,6 +966,47 @@ def recover_interrupted_jobs() -> dict[str, int]:
             (now,),
         )
     return {"recovered_jobs": job_cur.rowcount, "recovered_clips": clip_cur.rowcount}
+
+
+def create_sfx_asset(
+    *,
+    asset_id: str,
+    name: str,
+    original_filename: str,
+    file_path: str,
+    duration_seconds: float | None,
+    file_size_bytes: int,
+) -> dict[str, Any]:
+    now = utc_now_iso()
+    with get_connection() as conn:
+        conn.execute(
+            """
+            INSERT INTO sound_effects (
+                id, name, original_filename, file_path, duration_seconds, file_size_bytes, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (asset_id, name[:120], original_filename[:180], file_path, duration_seconds, int(file_size_bytes), now),
+        )
+        row = conn.execute("SELECT * FROM sound_effects WHERE id = ?", (asset_id,)).fetchone()
+    return dict(row) if row else {}
+
+
+def list_sfx_assets() -> list[dict[str, Any]]:
+    with get_connection() as conn:
+        rows = conn.execute("SELECT * FROM sound_effects ORDER BY created_at DESC").fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_sfx_asset(asset_id: str) -> dict[str, Any] | None:
+    with get_connection() as conn:
+        row = conn.execute("SELECT * FROM sound_effects WHERE id = ?", (asset_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def delete_sfx_asset(asset_id: str) -> bool:
+    with get_connection() as conn:
+        cur = conn.execute("DELETE FROM sound_effects WHERE id = ?", (asset_id,))
+        return cur.rowcount > 0
 
 
 def mark_all_audio_chunks_cleaned() -> int:

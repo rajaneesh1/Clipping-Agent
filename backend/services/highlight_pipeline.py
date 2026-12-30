@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .audio_energy_service import analyze_wav_chunk, summarize_window_audio
+from .hook_service import suggest_hooks_from_transcript
 from .ollama_service import is_ollama_reachable, score_candidates_with_ollama
 from .scene_motion_service import detect_scene_changes, summarize_window_scenes
 from .whisper_service import is_whisper_installed, transcribe_chunks
@@ -60,6 +61,36 @@ def _collect_window_transcript(
         if seg["end_seconds"] > start_seconds and seg["start_seconds"] < end_seconds
     ]
     return " ".join(parts).strip()
+
+
+def _collect_window_words(
+    segments: list[dict[str, Any]],
+    start_seconds: float,
+    end_seconds: float,
+) -> list[dict[str, Any]]:
+    """Collect word-level timestamps within [start_seconds, end_seconds], normalized relative to clip start."""
+    duration = max(0.0, end_seconds - start_seconds)
+    words: list[dict[str, Any]] = []
+    for seg in segments:
+        if seg["end_seconds"] <= start_seconds or seg["start_seconds"] >= end_seconds:
+            continue
+        for w in seg.get("words") or []:
+            token = str(w.get("word") or "").strip()
+            if not token:
+                continue
+            try:
+                raw_start = float(w["start"])
+                raw_end = float(w["end"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if raw_end <= start_seconds or raw_start >= end_seconds:
+                continue
+            rel_start = round(max(0.0, raw_start - start_seconds), 3)
+            rel_end = round(min(duration, raw_end - start_seconds), 3)
+            if rel_end > rel_start:
+                words.append({"word": token, "start": rel_start, "end": rel_end})
+    words.sort(key=lambda item: (item["start"], item["end"]))
+    return words[:600]
 
 
 def _build_candidate_windows(
@@ -287,6 +318,9 @@ def run_highlight_detection(
         audio_sum = summarize_window_audio(audio_bins, w_start, w_end)
         visual_sum = summarize_window_scenes(scene_events, w_start, w_end)
         excerpt = _collect_window_transcript(transcript_segments, w_start, w_end)
+        window_words = _collect_window_words(transcript_segments, w_start, w_end)
+        if not excerpt and window_words:
+            excerpt = " ".join(w["word"] for w in window_words)
         sig_scores = _compute_signal_score(audio_sum, visual_sum, excerpt, content_style)
         candidates.append(
             {
@@ -296,7 +330,8 @@ def run_highlight_detection(
                 "duration_seconds": round(w_end - w_start, 2),
                 "audio": audio_sum,
                 "visual": visual_sum,
-                "transcript_excerpt": excerpt[:1200],
+                "transcript_excerpt": excerpt[:4000],
+                "transcript_words": window_words,
                 "scores": sig_scores,
                 "engagement_score": sig_scores["signal_total"],
             }
@@ -331,9 +366,16 @@ def run_highlight_detection(
         if llm:
             # Blend real audio/visual signal score (35%) with Ollama semantic score (65%)
             final_score = round(min(100.0, sig["signal_total"] * 0.35 + llm["engagement_score"] * 0.65), 1)
+            llm_hook_pool = [llm["hook_text"], *(llm.get("hook_options") or [])]
+            grounded_hooks = suggest_hooks_from_transcript(
+                cand["transcript_excerpt"],
+                llm_hooks=[h for h in llm_hook_pool if h],
+                max_options=3,
+            )
             cand["engagement_score"] = final_score
             cand["title"] = llm["title"] or f"Highlight {idx + 1}"
-            cand["hook_text"] = llm["hook_text"] or None
+            cand["hook_options"] = grounded_hooks
+            cand["hook_text"] = grounded_hooks[0] if grounded_hooks else (llm["hook_text"] or None)
             cand["description"] = llm["description"] or None
             cand["hashtags"] = llm["hashtags"]
             cand["reason"] = llm["reason"] or _fallback_reason(cand["audio"], cand["visual"], content_style)
@@ -348,8 +390,10 @@ def run_highlight_detection(
         else:
             start_min = int(cand["start_seconds"] // 60)
             start_sec = int(cand["start_seconds"] % 60)
+            grounded_hooks = suggest_hooks_from_transcript(cand["transcript_excerpt"], max_options=3)
             cand["title"] = f"{video.get('title', 'Clip')[:38]} — {start_min:02d}:{start_sec:02d}"
-            cand["hook_text"] = None
+            cand["hook_options"] = grounded_hooks
+            cand["hook_text"] = grounded_hooks[0] if grounded_hooks else None
             cand["description"] = (
                 cand["transcript_excerpt"][:220]
                 if cand["transcript_excerpt"]

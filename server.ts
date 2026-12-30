@@ -36,9 +36,12 @@ const DOWNLOADS_DIR = path.join(DATA_DIR, 'downloads');
 const THUMBNAILS_DIR = path.join(DATA_DIR, 'thumbnails');
 const CHUNKS_DIR = path.join(DATA_DIR, 'chunks');
 const CLIPS_DIR = path.join(DATA_DIR, 'clips');
+const SFX_DIR = path.join(DATA_DIR, 'sfx');
 const STORE_PATH = path.join(DATA_DIR, 'preview_store.json');
 
 const ALLOWED_EXTENSIONS = new Set(['.mp4', '.mov', '.mkv', '.webm', '.avi', '.m4v']);
+const ALLOWED_SFX_EXTENSIONS = new Set(['.wav', '.mp3', '.m4a', '.ogg', '.flac', '.aac']);
+const MAX_SFX_BYTES = 25 * 1024 * 1024;
 const ALLOWED_DURATIONS = new Set([15, 30, 45, 60]);
 const ALLOWED_YOUTUBE_HOSTS = new Set([
   'youtube.com',
@@ -108,9 +111,11 @@ interface JobRecord {
   error_message: string | null;
   metadata?: {
     layout?: 'smart_crop' | 'blur_fit';
+    crop_x?: number | null;
     burn_subtitles?: boolean;
     include_hook?: boolean;
     dynamic_zoom?: boolean;
+    sound_effects?: ClipSoundEffect[];
   };
   attempt_count: number;
   started_at: string | null;
@@ -125,6 +130,7 @@ interface ClipRecord {
   video_title?: string;
   title: string;
   hook_text: string | null;
+  hook_options?: string[];
   description: string | null;
   hashtags: string[];
   start_seconds: number;
@@ -141,6 +147,7 @@ interface ClipRecord {
     llm_score: number | null;
   };
   transcript_excerpt: string;
+  transcript_words?: Array<{ word: string; start: number; end: number }>;
   analysis_engine: string;
   content_style: string;
   language_mode: string;
@@ -148,17 +155,37 @@ interface ClipRecord {
   thumbnail_path?: string | null;
   subtitle_path?: string | null;
   render_layout?: 'smart_crop' | 'blur_fit';
+  crop_x?: number | null;
+  tracking_mode?: string | null;
   encoder_used?: string | null;
   resolution?: string | null;
   file_size_bytes?: number | null;
   rendered_at?: string | null;
   render_error?: string | null;
+  sound_effects?: ClipSoundEffect[];
   has_file?: boolean;
   has_thumbnail?: boolean;
   has_subtitles?: boolean;
   status: 'draft' | 'rendering' | 'ready' | 'approved' | 'scheduled' | 'published' | 'failed';
   created_at: string;
   updated_at: string;
+}
+
+interface SoundEffectAsset {
+  id: string;
+  name: string;
+  original_filename: string;
+  file_path: string;
+  duration_seconds: number | null;
+  file_size_bytes: number;
+  created_at: string;
+}
+
+interface ClipSoundEffect {
+  asset_id: string;
+  name?: string;
+  start_seconds: number;
+  volume: number;
 }
 
 interface SettingsRecord {
@@ -198,6 +225,7 @@ interface StoreShape {
   jobs: JobRecord[];
   clips: ClipRecord[];
   schedules: PublishScheduleRecord[];
+  sound_effects: SoundEffectAsset[];
   settings: SettingsRecord;
 }
 
@@ -221,7 +249,7 @@ const DEFAULT_SETTINGS: SettingsRecord = {
 };
 
 function ensureDirs(): void {
-  for (const dir of [DATA_DIR, UPLOADS_DIR, DOWNLOADS_DIR, THUMBNAILS_DIR, CHUNKS_DIR, CLIPS_DIR]) {
+  for (const dir of [DATA_DIR, UPLOADS_DIR, DOWNLOADS_DIR, THUMBNAILS_DIR, CHUNKS_DIR, CLIPS_DIR, SFX_DIR]) {
     fs.mkdirSync(dir, { recursive: true });
   }
 }
@@ -234,6 +262,29 @@ function makeId(prefix: string): string {
   return `${prefix}_${crypto.randomBytes(6).toString('hex')}`;
 }
 
+function sanitizeSoundEffectsNode(raw: unknown, maxDuration = 3600): ClipSoundEffect[] {
+  if (!Array.isArray(raw)) return [];
+  const cleaned: ClipSoundEffect[] = [];
+  for (const item of raw.slice(0, 10)) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const assetId = String(obj.asset_id || '').trim();
+    if (!SAFE_ID_RE.test(assetId)) continue;
+    const startRaw = Number(obj.start_seconds ?? 0);
+    const volRaw = Number(obj.volume ?? 0.4);
+    const startSec = Number.isFinite(startRaw) ? Math.max(0, Math.min(maxDuration, startRaw)) : 0;
+    const volume = Number.isFinite(volRaw) ? Math.max(0, Math.min(1.5, volRaw)) : 0.4;
+    const name = typeof obj.name === 'string' ? obj.name.trim().slice(0, 120) : undefined;
+    cleaned.push({
+      asset_id: assetId,
+      ...(name ? { name } : {}),
+      start_seconds: Number(startSec.toFixed(2)),
+      volume: Number(volume.toFixed(2)),
+    });
+  }
+  return cleaned;
+}
+
 function loadStore(): StoreShape {
   ensureDirs();
   if (!fs.existsSync(STORE_PATH)) {
@@ -242,6 +293,7 @@ function loadStore(): StoreShape {
       jobs: [],
       clips: [],
       schedules: [],
+      sound_effects: [],
       settings: { ...DEFAULT_SETTINGS },
     };
     saveStore(initial);
@@ -255,6 +307,7 @@ function loadStore(): StoreShape {
       jobs: Array.isArray(parsed.jobs) ? parsed.jobs : [],
       clips: Array.isArray(parsed.clips) ? parsed.clips : [],
       schedules: Array.isArray(parsed.schedules) ? parsed.schedules : [],
+      sound_effects: Array.isArray(parsed.sound_effects) ? parsed.sound_effects : [],
       settings: { ...DEFAULT_SETTINGS, ...(parsed.settings || {}) },
     };
   } catch {
@@ -263,6 +316,7 @@ function loadStore(): StoreShape {
       jobs: [],
       clips: [],
       schedules: [],
+      sound_effects: [],
       settings: { ...DEFAULT_SETTINGS },
     };
   }
@@ -1166,28 +1220,201 @@ function escapeFfmpegFilterPathNode(filePath: string): string {
     .replace(/\]/g, '\\]');
 }
 
+interface CaptionWord {
+  word: string;
+  start: number;
+  end: number;
+}
+
+interface CaptionCueNode {
+  start: number;
+  end: number;
+  text: string;
+  words: CaptionWord[];
+}
+
+function normalizeWordTimestampsNode(rawWords: unknown, durationSeconds: number): CaptionWord[] {
+  if (!Array.isArray(rawWords) || durationSeconds <= 0.1) return [];
+  const cleaned: CaptionWord[] = [];
+  for (const item of rawWords) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const token = escapeAssTextNode(String(obj.word ?? ''));
+    const start = Math.max(0, Number(obj.start));
+    const end = Math.min(durationSeconds, Number(obj.end));
+    if (token && Number.isFinite(start) && Number.isFinite(end) && end > start) {
+      cleaned.push({ word: token, start: Number(start.toFixed(3)), end: Number(end.toFixed(3)) });
+    }
+  }
+  cleaned.sort((a, b) => a.start - b.start || a.end - b.end);
+  return cleaned.slice(0, 600);
+}
+
+function groupWordsIntoCuesNode(words: CaptionWord[], maxWords = 4, maxGap = 0.65): CaptionCueNode[] {
+  const cues: CaptionCueNode[] = [];
+  let bucket: CaptionWord[] = [];
+  const flush = () => {
+    if (bucket.length === 0) return;
+    cues.push({
+      start: bucket[0].start,
+      end: bucket[bucket.length - 1].end,
+      text: bucket.map((w) => w.word).join(' '),
+      words: [...bucket],
+    });
+    bucket = [];
+  };
+  for (const w of words) {
+    if (bucket.length > 0) {
+      const gap = w.start - bucket[bucket.length - 1].end;
+      if (gap >= maxGap || bucket.length >= maxWords) flush();
+    }
+    bucket.push(w);
+    if (/[.?!]$/.test(w.word)) flush();
+  }
+  flush();
+  return cues;
+}
+
+function splitTextIntoCuesNode(
+  text: string,
+  durationSeconds: number,
+  maxWords = 4,
+  spanStart = 0,
+  spanEnd?: number
+): CaptionCueNode[] {
+  const cleaned = escapeAssTextNode(text);
+  if (!cleaned || durationSeconds <= 0.4) return [];
+  const words = cleaned.split(' ').filter(Boolean);
+  if (words.length === 0) return [];
+  const startBound = Math.max(0, Math.min(spanStart, durationSeconds - 0.1));
+  const endBound = spanEnd === undefined ? durationSeconds : Math.max(startBound + 0.3, Math.min(durationSeconds, spanEnd));
+  const chunks: string[] = [];
+  for (let i = 0; i < words.length; i += maxWords) chunks.push(words.slice(i, i + maxWords).join(' '));
+  const totalChars = Math.max(1, chunks.reduce((a, c) => a + c.length, 0));
+  const usable = Math.max(0.3, endBound - startBound);
+  let cursor = startBound;
+  const cues: CaptionCueNode[] = [];
+  chunks.forEach((chunk, idx) => {
+    const end = idx === chunks.length - 1 ? endBound : Math.min(endBound, cursor + Math.max(0.35, usable * (chunk.length / totalChars)));
+    if (end > cursor) cues.push({ start: cursor, end, text: chunk, words: [] });
+    cursor = end;
+  });
+  return cues;
+}
+
+function suggestHooksFromTranscriptNode(transcript: string, maxOptions = 3): string[] {
+  const cleaned = escapeAssTextNode(transcript);
+  if (!cleaned) return [];
+  const stopwords = new Set([
+    'the', 'and', 'for', 'that', 'this', 'with', 'you', 'your', 'are', 'was', 'were',
+    'have', 'has', 'had', 'not', 'but', 'from', 'they', 'them', 'our', 'out', 'about',
+    'hai', 'hain', 'tha', 'thi', 'aur', 'par', 'mein', 'se', 'ko', 'ka', 'ki', 'ke',
+    'ye', 'yeh', 'wo', 'woh', 'bhi', 'toh', 'kya', 'ek', 'hi', 'nahi',
+  ]);
+  const hookWords = new Set([
+    'secret', 'mistake', 'truth', 'never', 'always', 'why', 'how', 'stop', 'biggest',
+    'reason', 'lesson', 'problem', 'fix', 'rule', 'habit', 'money', 'time', 'success',
+    'real', 'wrong', 'right', 'first', 'best', 'worst', 'focus', 'growth', 'life',
+    'galti', 'sach', 'asli', 'kyu', 'kyun', 'kaise', 'zaroori', 'paisa', 'waqt', 'bhai',
+  ]);
+  const tokenSet = (s: string) =>
+    new Set(
+      (s.toLowerCase().match(/[a-z0-9\u0900-\u097f]{2,}/g) || []).filter((t) => !stopwords.has(t))
+    );
+  const trimHook = (s: string) => {
+    const words = escapeAssTextNode(s).replace(/^[\s,;:\-—|"']+|[\s,;:\-—|"']+$/g, '').split(' ').filter(Boolean);
+    let out = words.slice(0, 10).join(' ');
+    if (out.length > 72) out = out.slice(0, 72).replace(/\s+\S*$/, '');
+    return out.replace(/[\s,;:\-—]+$/, '').trim();
+  };
+  const clauses = cleaned
+    .split(/(?<=[.?!।])\s+|(?<=[,;—])\s+|\s+-\s+/)
+    .map((p) => p.trim())
+    .filter((p) => p.split(' ').length >= 3);
+  if (clauses.length === 0 && cleaned.split(' ').length >= 2) clauses.push(cleaned);
+
+  const scored = clauses
+    .map((clause, idx) => {
+      const words = clause.split(' ');
+      const n = words.length;
+      let score = n >= 3 && n <= 9 ? 25 : n <= 14 ? 14 : 6;
+      const low = words.map((w) => w.toLowerCase().replace(/[^a-z0-9\u0900-\u097f]/g, ''));
+      score += Math.min(3, low.filter((w) => hookWords.has(w)).length) * 12;
+      if (clause.includes('?')) score += 16;
+      if (clause.includes('!')) score += 10;
+      if (/\d/.test(clause)) score += 10;
+      if (idx === 0) score += 8;
+      return { clause, score };
+    })
+    .sort((a, b) => b.score - a.score)
+    .map((x) => x.clause);
+
+  const pick = (pool: string[]) => {
+    const out: string[] = [];
+    const seen: Set<string>[] = [];
+    for (const raw of pool) {
+      const h = trimHook(raw);
+      if (!h || h.split(' ').length < 2) continue;
+      const key = tokenSet(h);
+      const dup = out.some((prev, i) => {
+        if (prev.toLowerCase() === h.toLowerCase()) return true;
+        const overlap = [...key].filter((t) => seen[i].has(t)).length;
+        return overlap / Math.max(1, Math.min(key.size, seen[i].size)) >= 0.78;
+      });
+      if (dup) continue;
+      out.push(h);
+      seen.push(key);
+      if (out.length >= maxOptions) break;
+    }
+    return out;
+  };
+
+  let res = pick(scored);
+  if (res.length < maxOptions) {
+    const words = cleaned.split(' ');
+    if (words.length >= 6) {
+      const mid = Math.max(2, Math.floor(words.length / 2));
+      res = pick([
+        ...res,
+        words.slice(0, Math.min(7, words.length)).join(' '),
+        words.slice(mid, Math.min(words.length, mid + 7)).join(' '),
+        words.slice(Math.max(0, words.length - 7)).join(' '),
+      ]);
+    }
+  }
+  return res.slice(0, maxOptions);
+}
+
 function writeClipSubtitlesNode(
   clipId: string,
   transcript: string,
   durationSeconds: number,
   hookText: string | null,
   burnSubtitles: boolean,
-  includeHook: boolean
-): { srtPath: string | null; assPath: string | null } {
+  includeHook: boolean,
+  wordTimestamps?: unknown
+): { srtPath: string | null; assPath: string | null; timingMode: string } {
   fs.mkdirSync(CLIPS_DIR, { recursive: true });
-  const cues: Array<{ start: number; end: number; text: string }> = [];
-  if (burnSubtitles && transcript) {
-    const words = escapeAssTextNode(transcript).split(' ').filter(Boolean);
-    const chunks: string[] = [];
-    for (let i = 0; i < words.length; i += 5) chunks.push(words.slice(i, i + 5).join(' '));
-    const totalChars = Math.max(1, chunks.reduce((a, c) => a + c.length, 0));
-    let cursor = 0;
-    const usable = Math.max(0.5, durationSeconds - 0.1);
-    chunks.forEach((chunk, idx) => {
-      const end = idx === chunks.length - 1 ? durationSeconds : Math.min(durationSeconds, cursor + Math.max(0.55, usable * (chunk.length / totalChars)));
-      if (end > cursor) cues.push({ start: cursor, end, text: chunk });
-      cursor = end;
-    });
+  let cues: CaptionCueNode[] = [];
+  let timingMode = 'none';
+
+  if (burnSubtitles) {
+    const cleanedText = escapeAssTextNode(transcript);
+    const editedWords = cleanedText ? cleanedText.split(' ').filter(Boolean) : [];
+    const timedWords = normalizeWordTimestampsNode(wordTimestamps, durationSeconds);
+    if (timedWords.length > 0 && editedWords.length > 0) {
+      if (editedWords.length === timedWords.length) {
+        const aligned = timedWords.map((w, i) => ({ word: editedWords[i], start: w.start, end: w.end }));
+        cues = groupWordsIntoCuesNode(aligned);
+        timingMode = 'word_timestamps';
+      } else {
+        cues = splitTextIntoCuesNode(cleanedText, durationSeconds, 4, timedWords[0].start, timedWords[timedWords.length - 1].end);
+        timingMode = 'estimated';
+      }
+    } else if (editedWords.length > 0) {
+      cues = splitTextIntoCuesNode(cleanedText, durationSeconds);
+      timingMode = 'estimated';
+    }
   }
 
   let srtPath: string | null = null;
@@ -1212,22 +1439,38 @@ function writeClipSubtitlesNode(
       '',
       '[V4+ Styles]',
       'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
-      'Style: Caption,DejaVu Sans,64,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0.5,0,1,5,2,2,80,80,280,1',
-      'Style: Hook,DejaVu Sans,68,&H00FFFFFF,&H0000FFFF,&H00121212,&HB0000000,-1,0,0,0,100,100,0.5,0,3,18,0,8,90,90,230,1',
+      'Style: Caption,DejaVu Sans,78,&H00FFFFFF,&H0000E5FF,&H00000000,&H90000000,-1,0,0,0,100,100,0.5,0,1,6,3,2,100,140,380,1',
+      'Style: Hook,DejaVu Sans,68,&H00FFFFFF,&H0000FFFF,&H00121212,&HB0000000,-1,0,0,0,100,100,0.5,0,3,18,0,8,90,110,240,1',
       '',
       '[Events]',
       'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
     ];
     if (safeHook) {
-      const hookEnd = Math.min(Math.max(1.8, durationSeconds), 3.0);
+      const hookEnd = Math.min(Math.max(0.5, durationSeconds), 2.0);
       lines.push(`Dialogue: 2,${formatAssTimeNode(0)},${formatAssTimeNode(hookEnd)},Hook,,0,0,0,,${safeHook}`);
     }
     for (const c of cues) {
-      lines.push(`Dialogue: 1,${formatAssTimeNode(c.start)},${formatAssTimeNode(c.end)},Caption,,0,0,0,,${escapeAssTextNode(c.text)}`);
+      if (c.words && c.words.length > 0) {
+        c.words.forEach((activeW, activeIdx) => {
+          const evStart = activeW.start;
+          const nextW = c.words[activeIdx + 1];
+          const evEnd = nextW && nextW.start > evStart ? nextW.start : activeW.end;
+          if (evEnd <= evStart) return;
+          const rendered = c.words
+            .map((w, j) => {
+              const safeTok = escapeAssTextNode(w.word);
+              return j === activeIdx ? `{\\c&H0000E5FF&}${safeTok}{\\c&H00FFFFFF&}` : safeTok;
+            })
+            .join(' ');
+          lines.push(`Dialogue: 1,${formatAssTimeNode(evStart)},${formatAssTimeNode(evEnd)},Caption,,0,0,0,,${rendered}`);
+        });
+      } else {
+        lines.push(`Dialogue: 1,${formatAssTimeNode(c.start)},${formatAssTimeNode(c.end)},Caption,,0,0,0,,${escapeAssTextNode(c.text)}`);
+      }
     }
     fs.writeFileSync(assPath, lines.join('\n') + '\n', 'utf-8');
   }
-  return { srtPath, assPath };
+  return { srtPath, assPath, timingMode };
 }
 
 let cachedNvencUsable: boolean | null = null;
@@ -1251,6 +1494,155 @@ async function checkNvencUsableNode(): Promise<boolean> {
   return cachedNvencUsable;
 }
 
+interface CropKeyframe {
+  t: number;
+  x_norm: number;
+}
+
+function clamp01(v: number): number {
+  return Math.max(0, Math.min(1, v));
+}
+
+function buildCropXExpressionNode(keyframes: CropKeyframe[]): string {
+  if (!keyframes || keyframes.length === 0) return 'clip((iw-ow)*0.5000,0,iw-ow)';
+  const sorted = [...keyframes].sort((a, b) => a.t - b.t).map((k) => ({ t: k.t, x_norm: clamp01(k.x_norm) }));
+  if (sorted.length === 1) return `clip((iw-ow)*${sorted[0].x_norm.toFixed(4)},0,iw-ow)`;
+  const xs = sorted.map((k) => k.x_norm);
+  if (Math.max(...xs) - Math.min(...xs) < 0.02) {
+    const avg = xs.reduce((a, b) => a + b, 0) / xs.length;
+    return `clip((iw-ow)*${avg.toFixed(4)},0,iw-ow)`;
+  }
+  let expr = sorted[sorted.length - 1].x_norm.toFixed(4);
+  for (let i = sorted.length - 2; i >= 0; i--) {
+    const { t: t0, x_norm: x0 } = sorted[i];
+    const { t: t1, x_norm: x1 } = sorted[i + 1];
+    const dt = Math.max(0.05, t1 - t0);
+    const slope = (x1 - x0) / dt;
+    const seg = `${x0.toFixed(4)}+(${slope.toFixed(5)})*(t-${t0.toFixed(2)})`;
+    expr = `if(lt(t,${t1.toFixed(2)}),${seg},${expr})`;
+  }
+  return `clip((iw-ow)*(${expr}),0,iw-ow)`;
+}
+
+function smoothCropKeyframesNode(raw: Array<{ t: number; x: number }>, maxKeyframes = 10): CropKeyframe[] {
+  if (raw.length === 0) return [{ t: 0, x_norm: 0.5 }];
+  const sorted = [...raw].sort((a, b) => a.t - b.t);
+  let curX = clamp01(sorted[0].x);
+  let prevT = sorted[0].t;
+  const smoothed: CropKeyframe[] = [{ t: prevT, x_norm: curX }];
+  const alpha = 0.28;
+  const maxSpeed = 0.22;
+  for (let i = 1; i < sorted.length; i++) {
+    const dt = Math.max(0.05, sorted[i].t - prevT);
+    const ema = curX + alpha * (clamp01(sorted[i].x) - curX);
+    const maxDelta = maxSpeed * dt;
+    const step = Math.max(-maxDelta, Math.min(maxDelta, ema - curX));
+    curX = clamp01(curX + step);
+    smoothed.push({ t: sorted[i].t, x_norm: curX });
+    prevT = sorted[i].t;
+  }
+  if (smoothed.length <= maxKeyframes) {
+    return smoothed.map((k) => ({ t: Number(k.t.toFixed(2)), x_norm: Number(k.x_norm.toFixed(4)) }));
+  }
+  const last = smoothed.length - 1;
+  const out: CropKeyframe[] = [];
+  const seen = new Set<number>();
+  for (let i = 0; i < maxKeyframes; i++) {
+    const idx = Math.round((i * last) / (maxKeyframes - 1));
+    if (!seen.has(idx)) {
+      seen.add(idx);
+      out.push({ t: Number(smoothed[idx].t.toFixed(2)), x_norm: Number(smoothed[idx].x_norm.toFixed(4)) });
+    }
+  }
+  return out;
+}
+
+async function detectMotionCropNode(
+  sourcePath: string,
+  startSec: number,
+  durationSec: number
+): Promise<{ mode: string; keyframes: CropKeyframe[] }> {
+  const sampleW = 96;
+  const sampleH = 54;
+  const frameSize = sampleW * sampleH;
+  const fps = durationSec > 45 ? 1 : 2;
+  try {
+    const stdout = await new Promise<Buffer>((resolve, reject) => {
+      const child = spawn(
+        'ffmpeg',
+        [
+          '-nostdin',
+          '-hide_banner',
+          '-loglevel',
+          'error',
+          '-ss',
+          startSec.toFixed(2),
+          '-t',
+          durationSec.toFixed(2),
+          '-i',
+          sourcePath,
+          '-vf',
+          `fps=${fps},scale=${sampleW}:${sampleH},format=gray`,
+          '-an',
+          '-f',
+          'rawvideo',
+          'pipe:1',
+        ],
+        { stdio: ['ignore', 'pipe', 'ignore'] }
+      );
+      const chunks: Buffer[] = [];
+      let total = 0;
+      const cap = 4 * 1024 * 1024;
+      const timer = setTimeout(() => {
+        child.kill();
+        reject(new Error('Motion tracking timed out'));
+      }, 30000);
+      child.stdout.on('data', (chunk: Buffer) => {
+        if (total + chunk.length <= cap) {
+          chunks.push(chunk);
+          total += chunk.length;
+        }
+      });
+      child.on('error', (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+      child.on('close', (code) => {
+        clearTimeout(timer);
+        if (code === 0) resolve(Buffer.concat(chunks));
+        else reject(new Error(`ffmpeg exited ${code}`));
+      });
+    });
+    const count = Math.floor(stdout.length / frameSize);
+    if (count < 2) return { mode: 'center_fallback', keyframes: [{ t: 0, x_norm: 0.5 }] };
+    const samples: Array<{ t: number; x: number }> = [];
+    for (let f = 1; f < count; f++) {
+      const prevOff = (f - 1) * frameSize;
+      const currOff = f * frameSize;
+      let weighted = 0;
+      let energy = 0;
+      for (let y = 0; y < sampleH; y++) {
+        const r = y * sampleW;
+        for (let x = 0; x < sampleW; x++) {
+          const diff = Math.abs(stdout[currOff + r + x] - stdout[prevOff + r + x]);
+          if (diff >= 14) {
+            weighted += diff * x;
+            energy += diff;
+          }
+        }
+      }
+      if (energy >= frameSize * 0.45) {
+        samples.push({ t: f / fps, x: clamp01(weighted / energy / Math.max(1, sampleW - 1)) });
+      }
+    }
+    if (samples.length === 0) return { mode: 'center_fallback', keyframes: [{ t: 0, x_norm: 0.5 }] };
+    if (samples[0].t > 0) samples.unshift({ t: 0, x: samples[0].x });
+    return { mode: 'motion_track', keyframes: smoothCropKeyframesNode(samples) };
+  } catch {
+    return { mode: 'center_fallback', keyframes: [{ t: 0, x_norm: 0.5 }] };
+  }
+}
+
 async function runRenderClipJob(jobId: string): Promise<void> {
   cancelledJobs.delete(jobId);
   const store = loadStore();
@@ -1271,6 +1663,8 @@ async function runRenderClipJob(jobId: string): Promise<void> {
   const s = store.settings;
   const opts = job.metadata || {};
   const layout: 'smart_crop' | 'blur_fit' = opts.layout || s.render_layout || 'smart_crop';
+  const rawCropX = Object.prototype.hasOwnProperty.call(opts, 'crop_x') ? opts.crop_x : clip.crop_x;
+  const manualCropX = typeof rawCropX === 'number' && Number.isFinite(rawCropX) ? Math.max(0, Math.min(1, rawCropX)) : null;
   const burnSubtitles = opts.burn_subtitles ?? s.auto_subtitles ?? true;
   const includeHook = opts.include_hook ?? true;
   const dynamicZoom = opts.dynamic_zoom ?? s.auto_zoom_effects ?? true;
@@ -1287,23 +1681,47 @@ async function runRenderClipJob(jobId: string): Promise<void> {
       target.status = 'rendering';
       target.render_error = null;
       target.render_layout = layout;
+      target.crop_x = manualCropX;
       target.updated_at = nowIso();
     }
   });
 
   try {
     ensureDirs();
-    const { srtPath, assPath } = writeClipSubtitlesNode(
+    const { srtPath, assPath, timingMode } = writeClipSubtitlesNode(
       clip.id,
       clip.transcript_excerpt || '',
       durationSec,
       clip.hook_text,
       burnSubtitles,
-      includeHook
+      includeHook,
+      clip.transcript_words
     );
+    void timingMode;
 
     const useNvenc = (s.hardware_mode === 'nvidia_cuda' || s.hardware_mode === 'auto') && (await checkNvencUsableNode());
     const encoder = useNvenc ? 'h264_nvenc' : 'libx264';
+
+    let trackingMode = 'blur_fit';
+    let cropXExpr = 'clip((iw-ow)*0.5000,0,iw-ow)';
+    if (layout === 'smart_crop') {
+      if (manualCropX !== null) {
+        trackingMode = 'manual_override';
+        cropXExpr = `clip((iw-ow)*${manualCropX.toFixed(4)},0,iw-ow)`;
+      } else {
+        patchJob(jobId, {
+          status: 'running',
+          stage: 'Tracking Subject',
+          progress_percent: 4,
+          started_at: nowIso(),
+          error_message: null,
+          detail_message: 'Analyzing motion centroid for smooth 9:16 crop...',
+        });
+        const track = await detectMotionCropNode(video.file_path, startSec, durationSec);
+        trackingMode = track.mode;
+        cropXExpr = buildCropXExpressionNode(track.keyframes);
+      }
+    }
 
     const stages: string[] = [];
     if (layout === 'blur_fit') {
@@ -1314,7 +1732,7 @@ async function runRenderClipJob(jobId: string): Promise<void> {
         '[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1[framed]'
       );
     } else {
-      stages.push('[0:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1[framed]');
+      stages.push(`[0:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920:x='${cropXExpr}':y=(ih-oh)/2,setsar=1[framed]`);
     }
     let lastLabel = 'framed';
     if (dynamicZoom) {
@@ -1329,11 +1747,69 @@ async function runRenderClipJob(jobId: string): Promise<void> {
       stages.push(`[${lastLabel}]format=yuv420p[vout]`);
     }
 
+    const requestedSfx = Array.isArray(opts.sound_effects)
+      ? opts.sound_effects
+      : Array.isArray(clip.sound_effects)
+        ? clip.sound_effects
+        : [];
+    const resolvedSfx: Array<{ file_path: string; start_seconds: number; volume: number; name: string }> = [];
+    for (const item of requestedSfx.slice(0, 10)) {
+      const asset = store.sound_effects.find((a) => a.id === item.asset_id);
+      if (!asset) {
+        console.error(`[ClipAgent ERROR] render_clip (${jobId}) [${clip.id}]: missing SFX asset ${item.asset_id}`);
+        continue;
+      }
+      const safeSfxPath = isConfinedPath(SFX_DIR, asset.file_path);
+      if (!safeSfxPath || !fs.existsSync(safeSfxPath)) {
+        throw new Error(`Sound effect file missing on disk: ${asset.name}`);
+      }
+      resolvedSfx.push({
+        file_path: safeSfxPath,
+        start_seconds: Math.max(0, Math.min(durationSec, Number(item.start_seconds || 0))),
+        volume: Math.max(0, Math.min(1.5, Number(item.volume ?? 0.4))),
+        name: asset.name,
+      });
+    }
+
+    if (resolvedSfx.length > 0) {
+      const sfxLabels: string[] = [];
+      resolvedSfx.forEach((item, idx) => {
+        const inputIdx = idx + 1;
+        const delayMs = Math.max(0, Math.round(item.start_seconds * 1000));
+        const label = `sfx${idx}`;
+        stages.push(
+          `[${inputIdx}:a:0]aformat=sample_rates=48000:channel_layouts=stereo,volume=${item.volume.toFixed(3)},adelay=${delayMs}|${delayMs}[${label}]`
+        );
+        sfxLabels.push(`[${label}]`);
+      });
+      if (sfxLabels.length === 1) {
+        stages.push(`${sfxLabels[0]}apad=whole_dur=${durationSec.toFixed(2)},atrim=0:${durationSec.toFixed(2)}[sfx_bus]`);
+      } else {
+        stages.push(
+          `${sfxLabels.join('')}amix=inputs=${sfxLabels.length}:duration=longest:dropout_transition=0:normalize=0,apad=whole_dur=${durationSec.toFixed(2)},atrim=0:${durationSec.toFixed(2)}[sfx_bus]`
+        );
+      }
+      if (video.has_audio) {
+        stages.push('[0:a:0]aformat=sample_rates=48000:channel_layouts=stereo,asplit=2[speech_main][speech_sc]');
+        stages.push('[sfx_bus][speech_sc]sidechaincompress=threshold=0.03:ratio=6:attack=15:release=250:makeup=1[sfx_ducked]');
+        stages.push('[speech_main][sfx_ducked]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,loudnorm=I=-16:TP=-1.5:LRA=11[aout]');
+      } else {
+        stages.push('[sfx_bus]loudnorm=I=-16:TP=-1.5:LRA=11[aout]');
+      }
+    }
+
+    const expectAudio = Boolean(video.has_audio || resolvedSfx.length > 0);
     const args = ['-y', '-hide_banner', '-progress', 'pipe:1', '-nostats'];
     if (s.ffmpeg_threads > 0) args.push('-threads', String(s.ffmpeg_threads));
-    args.push('-ss', startSec.toFixed(2), '-t', durationSec.toFixed(2), '-i', video.file_path, '-filter_complex', stages.join(';'), '-map', '[vout]');
+    args.push('-ss', startSec.toFixed(2), '-t', durationSec.toFixed(2), '-i', video.file_path);
+    for (const item of resolvedSfx) {
+      args.push('-i', item.file_path);
+    }
+    args.push('-filter_complex', stages.join(';'), '-map', '[vout]');
 
-    if (video.has_audio) {
+    if (resolvedSfx.length > 0) {
+      args.push('-map', '[aout]', '-c:a', 'aac', '-b:a', '160k', '-ar', '48000');
+    } else if (video.has_audio) {
       args.push('-map', '0:a:0?', '-af', 'loudnorm=I=-16:TP=-1.5:LRA=11', '-c:a', 'aac', '-b:a', '160k', '-ar', '48000');
     } else {
       args.push('-an');
@@ -1387,6 +1863,28 @@ async function runRenderClipJob(jobId: string): Promise<void> {
       });
     });
 
+    const verified = await probeVideo(tmpMp4);
+    const verifyIssues: string[] = [];
+    if (verified.width !== 1080 || verified.height !== 1920) {
+      verifyIssues.push(`expected 1080x1920, got ${verified.width}x${verified.height}`);
+    }
+    if ((verified.video_codec || '').toLowerCase() !== 'h264') {
+      verifyIssues.push(`expected video codec h264, got ${verified.video_codec}`);
+    }
+    if (expectAudio) {
+      if (!verified.has_audio) {
+        verifyIssues.push('expected AAC audio track, got no audio stream');
+      } else if ((verified.audio_codec || '').toLowerCase() !== 'aac') {
+        verifyIssues.push(`expected audio codec aac, got ${verified.audio_codec}`);
+      }
+    }
+    if (!verified.duration_seconds || verified.duration_seconds < 0.4) {
+      verifyIssues.push(`unexpected short duration (${verified.duration_seconds ?? 0}s)`);
+    }
+    if (verifyIssues.length > 0) {
+      throw new Error(`Export verification failed (${verifyIssues.join('; ')}).`);
+    }
+
     fs.renameSync(tmpMp4, outMp4);
     const hasThumb = await extractThumbnail(outMp4, thumbJpg, durationSec);
     const fileSize = fs.statSync(outMp4).size;
@@ -1399,6 +1897,7 @@ async function runRenderClipJob(jobId: string): Promise<void> {
         target.thumbnail_path = hasThumb ? thumbJpg : null;
         target.subtitle_path = srtPath;
         target.render_layout = layout;
+        target.tracking_mode = trackingMode;
         target.encoder_used = encoder;
         target.resolution = '1080x1920';
         target.file_size_bytes = fileSize;
@@ -1408,16 +1907,20 @@ async function runRenderClipJob(jobId: string): Promise<void> {
       }
     });
 
+    const sfxNote = resolvedSfx.length > 0 ? `, ${resolvedSfx.length} SFX` : '';
     patchJob(jobId, {
       status: 'completed',
       stage: 'Clip Exported',
       progress_percent: 100,
-      detail_message: `Exported 1080×1920 MP4 via ${encoder} (watermark-free).`,
+      detail_message: `Exported 1080×1920 ${verified.video_codec || 'h264'}${verified.audio_codec ? '/' + verified.audio_codec : ''} MP4 via ${encoder} (${trackingMode}${sfxNote}, watermark-free, ffprobe verified).`,
       completed_at: nowIso(),
     });
   } catch (err) {
     fs.rmSync(tmpMp4, { force: true });
     const msg = err instanceof Error ? err.message : 'Render failed.';
+    if (msg !== 'CANCELLED') {
+      console.error(`[ClipAgent ERROR] render_clip (${jobId}) [${clip.id}]: ${msg}`);
+    }
     if (msg === 'CANCELLED') {
       mutateStore((st) => {
         const target = st.clips.find((c) => c.id === clip.id);
@@ -1515,6 +2018,32 @@ async function startServer() {
         const ext = path.extname(file.originalname || '').toLowerCase();
         if (!ALLOWED_EXTENSIONS.has(ext)) {
           return cb(new Error(`Unsupported format '${ext || 'unknown'}'. Allowed: ${[...ALLOWED_EXTENSIONS].join(', ')}`));
+        }
+        cb(null, true);
+      },
+    });
+    const sfxStorage = multer.diskStorage({
+      destination: (_req, _file, cb) => {
+        ensureDirs();
+        cb(null, SFX_DIR);
+      },
+      filename: (_req, file, cb) => {
+        const ext = path.extname(file.originalname || '').toLowerCase();
+        const safeExt = ALLOWED_SFX_EXTENSIONS.has(ext) ? ext : '.wav';
+        cb(null, `${makeId('sfx')}${safeExt}`);
+      },
+    });
+    const sfxUpload = multer({
+      storage: sfxStorage,
+      limits: { fileSize: MAX_SFX_BYTES },
+      fileFilter: (_req, file, cb) => {
+        const ext = path.extname(file.originalname || '').toLowerCase();
+        if (!ALLOWED_SFX_EXTENSIONS.has(ext)) {
+          return cb(
+            new Error(
+              `Unsupported audio format '${ext || 'unknown'}'. Allowed: ${[...ALLOWED_SFX_EXTENSIONS].join(', ')}`
+            )
+          );
         }
         cb(null, true);
       },
@@ -2183,8 +2712,95 @@ async function startServer() {
       res.json({
         clips,
         phase_status: 'phase_4_active',
-        note: 'Watermark-free 1080×1920 vertical FFmpeg rendering with subtitles, opening hooks, and dynamic zoom is active.',
+        note: 'Watermark-free 1080×1920 vertical FFmpeg rendering with subtitles, opening hooks, SFX ducking, and dynamic zoom is active.',
       });
+    });
+
+    // ---------------- Licensed Local Sound Effects Library ----------------
+    app.get('/api/sfx', (_req: Request, res: Response) => {
+      const store = loadStore();
+      res.json({ sfx: store.sound_effects });
+    });
+
+    app.post('/api/sfx/upload', (req: Request, res: Response) => {
+      sfxUpload.single('file')(req, res, async (err: unknown) => {
+        if (err) {
+          const msg = err instanceof Error ? err.message : 'Sound effect upload failed.';
+          return res.status(400).json({ detail: msg });
+        }
+        const file = req.file;
+        if (!file) {
+          return res.status(400).json({ detail: 'No audio file uploaded.' });
+        }
+        const safePath = isConfinedPath(SFX_DIR, file.path);
+        if (!safePath) {
+          fs.rmSync(file.path, { force: true });
+          return res.status(400).json({ detail: 'Invalid upload path.' });
+        }
+        try {
+          if (file.size <= 0) {
+            fs.rmSync(safePath, { force: true });
+            return res.status(400).json({ detail: 'Uploaded audio file is empty.' });
+          }
+          const meta = await probeVideo(safePath);
+          if (!meta.has_audio || !meta.duration_seconds || meta.duration_seconds <= 0.05) {
+            fs.rmSync(safePath, { force: true });
+            return res.status(400).json({ detail: 'File does not contain a valid playable audio track.' });
+          }
+          const origName = sanitizeFilename(file.originalname || path.basename(safePath));
+          const customName = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+          const displayName =
+            (customName || path.parse(origName).name.replace(/[_-]+/g, ' ')).trim().slice(0, 120) || origName;
+          const id = path.parse(safePath).name;
+          const record: SoundEffectAsset = {
+            id,
+            name: displayName,
+            original_filename: origName,
+            file_path: safePath,
+            duration_seconds: meta.duration_seconds,
+            file_size_bytes: file.size,
+            created_at: nowIso(),
+          };
+          mutateStore((s) => {
+            s.sound_effects.unshift(record);
+          });
+          return res.status(201).json({ sfx: record });
+        } catch (probeErr) {
+          fs.rmSync(safePath, { force: true });
+          const msg = probeErr instanceof Error ? probeErr.message : 'Invalid audio file.';
+          console.error(`[ClipAgent ERROR] sfx_upload: ${msg}`);
+          return res.status(400).json({ detail: `Invalid audio file: ${msg}` });
+        }
+      });
+    });
+
+    app.get('/api/sfx/:id/stream', (req: Request, res: Response) => {
+      const id = String(req.params.id || '');
+      if (!SAFE_ID_RE.test(id)) return res.status(400).json({ detail: 'Invalid sound effect ID.' });
+      const asset = loadStore().sound_effects.find((a) => a.id === id);
+      if (!asset) return res.status(404).json({ detail: 'Sound effect not found.' });
+      const safe = isConfinedPath(SFX_DIR, asset.file_path);
+      if (!safe || !fs.existsSync(safe)) return res.status(404).json({ detail: 'Sound effect file missing.' });
+      return res.sendFile(safe);
+    });
+
+    app.delete('/api/sfx/:id', (req: Request, res: Response) => {
+      const id = String(req.params.id || '');
+      if (!SAFE_ID_RE.test(id)) return res.status(400).json({ detail: 'Invalid sound effect ID.' });
+      const store = loadStore();
+      const asset = store.sound_effects.find((a) => a.id === id);
+      if (!asset) return res.status(404).json({ detail: 'Sound effect not found.' });
+      const safe = isConfinedPath(SFX_DIR, asset.file_path);
+      if (safe) fs.rmSync(safe, { force: true });
+      mutateStore((s) => {
+        s.sound_effects = s.sound_effects.filter((a) => a.id !== id);
+        for (const c of s.clips) {
+          if (Array.isArray(c.sound_effects)) {
+            c.sound_effects = c.sound_effects.filter((item) => item.asset_id !== id);
+          }
+        }
+      });
+      return res.json({ deleted: true, id });
     });
 
     app.post('/api/clips/analyze/:videoId', (req: Request, res: Response) => {
@@ -2282,11 +2898,21 @@ async function startServer() {
         return res.status(409).json({ detail: 'Source video file is unavailable.' });
       }
       const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const parsedCropX =
+        body.crop_x === null
+          ? null
+          : typeof body.crop_x === 'number' && Number.isFinite(body.crop_x)
+            ? Math.max(0, Math.min(1, body.crop_x))
+            : undefined;
       const opts = {
         layout: body.layout === 'blur_fit' ? 'blur_fit' as const : body.layout === 'smart_crop' ? 'smart_crop' as const : undefined,
+        ...(parsedCropX !== undefined ? { crop_x: parsedCropX } : {}),
         burn_subtitles: typeof body.burn_subtitles === 'boolean' ? body.burn_subtitles : undefined,
         include_hook: typeof body.include_hook === 'boolean' ? body.include_hook : undefined,
         dynamic_zoom: typeof body.dynamic_zoom === 'boolean' ? body.dynamic_zoom : undefined,
+        ...(Array.isArray(body.sound_effects)
+          ? { sound_effects: sanitizeSoundEffectsNode(body.sound_effects, clip.duration_seconds || 3600) }
+          : {}),
       };
       const ts = nowIso();
       const job: JobRecord = {
@@ -2374,6 +3000,37 @@ async function startServer() {
       res.type('image/jpeg').sendFile(safe);
     });
 
+    app.post('/api/clips/:id/suggest-hooks', (req: Request, res: Response) => {
+      const id = String(req.params.id || '');
+      if (!SAFE_ID_RE.test(id)) return res.status(400).json({ detail: 'Invalid clip ID.' });
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const store = loadStore();
+      const clip = store.clips.find((c) => c.id === id);
+      if (!clip) return res.status(404).json({ detail: 'Clip not found.' });
+      const sourceText =
+        typeof body.transcript_excerpt === 'string'
+          ? body.transcript_excerpt.slice(0, 4000)
+          : clip.transcript_excerpt || '';
+      const options = suggestHooksFromTranscriptNode(sourceText, 3);
+      if (options.length > 0) {
+        mutateStore((s) => {
+          const target = s.clips.find((c) => c.id === id);
+          if (target) {
+            target.hook_options = options;
+            target.updated_at = nowIso();
+          }
+        });
+      }
+      res.json({
+        clip_id: id,
+        hook_options: options,
+        message:
+          options.length > 0
+            ? `Suggested ${options.length} hook option${options.length === 1 ? '' : 's'} grounded in the clip transcript.`
+            : 'No transcript text available yet. Add or transcribe subtitle text first, or write your own hook.',
+      });
+    });
+
     app.get('/api/clips/:id', (req: Request, res: Response) => {
       const id = String(req.params.id || '');
       if (!SAFE_ID_RE.test(id)) return res.status(400).json({ detail: 'Invalid clip ID.' });
@@ -2399,6 +3056,12 @@ async function startServer() {
         if (typeof body.hook_text === 'string') {
           target.hook_text = body.hook_text.trim().slice(0, 160) || null;
         }
+        if (Array.isArray(body.hook_options)) {
+          target.hook_options = body.hook_options
+            .map((h: unknown) => String(h).trim().slice(0, 120))
+            .filter(Boolean)
+            .slice(0, 3);
+        }
         if (typeof body.description === 'string') {
           target.description = body.description.trim().slice(0, 800) || null;
         }
@@ -2407,6 +3070,20 @@ async function startServer() {
             .map((t: unknown) => `#${String(t).replace(/^#+/, '').replace(/\s+/g, '').trim().toLowerCase()}`)
             .filter((t: string) => t.length > 1)
             .slice(0, 10);
+        }
+        if (typeof body.transcript_excerpt === 'string') {
+          target.transcript_excerpt = body.transcript_excerpt.trim().slice(0, 4000);
+        }
+        if (Array.isArray(body.transcript_words)) {
+          target.transcript_words = normalizeWordTimestampsNode(body.transcript_words, target.duration_seconds || 3600);
+        }
+        if (body.crop_x === null) {
+          target.crop_x = null;
+        } else if (typeof body.crop_x === 'number' && Number.isFinite(body.crop_x)) {
+          target.crop_x = Math.max(0, Math.min(1, body.crop_x));
+        }
+        if (Array.isArray(body.sound_effects)) {
+          target.sound_effects = sanitizeSoundEffectsNode(body.sound_effects, target.duration_seconds || 3600);
         }
         if (body.status === 'draft' || body.status === 'approved' || body.status === 'ready') {
           target.status = body.status;

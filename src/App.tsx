@@ -13,9 +13,11 @@ import type {
   AppSettings,
   ClipItem,
   ClipRenderOptions,
+  ClipSoundEffect,
   JobItem,
   NavSection,
   PublishingOverview,
+  SoundEffectAsset,
   SystemCapabilities,
   VideoItem,
 } from './types/clipagent';
@@ -38,6 +40,7 @@ export default function App() {
   const [videos, setVideos] = useState<VideoItem[]>([]);
   const [jobs, setJobs] = useState<JobItem[]>([]);
   const [clips, setClips] = useState<ClipItem[]>([]);
+  const [sfxAssets, setSfxAssets] = useState<SoundEffectAsset[]>([]);
   const [publishing, setPublishing] = useState<PublishingOverview | null>(null);
 
   const [loadingVideos, setLoadingVideos] = useState(true);
@@ -106,6 +109,15 @@ export default function App() {
     }
   }, []);
 
+  const loadSfx = useCallback(async () => {
+    try {
+      const res = await api.listSfx();
+      setSfxAssets(res.sfx);
+    } catch {
+      // ignore transient error
+    }
+  }, []);
+
   const loadStaticData = useCallback(async () => {
     const [capRes, setRes, pubRes] = await Promise.allSettled([
       api.getCapabilities(),
@@ -121,7 +133,8 @@ export default function App() {
     void loadStaticData();
     void loadJobs();
     void loadClips();
-  }, [loadStaticData, loadJobs, loadClips]);
+    void loadSfx();
+  }, [loadStaticData, loadJobs, loadClips, loadSfx]);
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -202,13 +215,44 @@ export default function App() {
     patch: {
       title?: string;
       hook_text?: string;
+      hook_options?: string[];
       description?: string;
       hashtags?: string[];
+      transcript_excerpt?: string;
+      crop_x?: number | null;
+      sound_effects?: ClipSoundEffect[];
       status?: 'draft' | 'approved';
     }
   ) => {
     const { clip } = await api.updateClip(clipId, patch);
     setClips((prev) => prev.map((c) => (c.id === clipId ? clip : c)));
+  };
+
+  const handleUploadSfx = async (file: File, name?: string) => {
+    const { sfx } = await api.uploadSfx(file, name);
+    setSfxAssets((prev) => [sfx, ...prev.filter((a) => a.id !== sfx.id)]);
+    return sfx;
+  };
+
+  const handleDeleteSfx = async (assetId: string) => {
+    await api.deleteSfx(assetId);
+    setSfxAssets((prev) => prev.filter((a) => a.id !== assetId));
+    setClips((prev) =>
+      prev.map((c) => ({
+        ...c,
+        sound_effects: (c.sound_effects || []).filter((item) => item.asset_id !== assetId),
+      }))
+    );
+  };
+
+  const handleSuggestHooks = async (clipId: string, transcriptExcerpt?: string) => {
+    const result = await api.suggestHooks(clipId, transcriptExcerpt);
+    if (result.hook_options.length > 0) {
+      setClips((prev) =>
+        prev.map((c) => (c.id === clipId ? { ...c, hook_options: result.hook_options } : c))
+      );
+    }
+    return result;
   };
 
   const handleDeleteClip = async (clipId: string) => {
@@ -403,6 +447,7 @@ export default function App() {
           {section === 'clips' && (
             <ClipsView
               clips={clips}
+              sfxAssets={sfxAssets}
               videos={videos}
               jobs={jobs}
               settings={settings}
@@ -413,6 +458,9 @@ export default function App() {
               onRenderClip={handleRenderClip}
               onRenderBatch={handleRenderBatch}
               onUpdateClip={handleUpdateClip}
+              onSuggestHooks={handleSuggestHooks}
+              onUploadSfx={handleUploadSfx}
+              onDeleteSfx={handleDeleteSfx}
               onDeleteClip={handleDeleteClip}
               onScheduleClip={(clipId) => {
                 setScheduleClipId(clipId);

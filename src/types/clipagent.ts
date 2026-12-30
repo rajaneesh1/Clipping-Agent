@@ -96,11 +96,30 @@ export type WhisperLanguage = 'hinglish' | 'en' | 'hi' | 'auto';
 export type WhisperComputeType = 'int8_float16' | 'float16' | 'int8';
 export type RenderLayout = 'smart_crop' | 'blur_fit';
 
+export interface SoundEffectAsset {
+  id: string;
+  name: string;
+  original_filename: string;
+  file_path: string;
+  duration_seconds: number | null;
+  file_size_bytes: number;
+  created_at: string;
+}
+
+export interface ClipSoundEffect {
+  asset_id: string;
+  name?: string;
+  start_seconds: number;
+  volume: number;
+}
+
 export interface ClipRenderOptions {
   layout?: RenderLayout;
+  crop_x?: number | null;
   burn_subtitles?: boolean;
   include_hook?: boolean;
   dynamic_zoom?: boolean;
+  sound_effects?: ClipSoundEffect[];
 }
 
 export interface AppSettings {
@@ -186,12 +205,19 @@ export interface ClipScoreBreakdown {
   llm_score?: number | null;
 }
 
+export interface TranscriptWord {
+  word: string;
+  start: number;
+  end: number;
+}
+
 export interface ClipItem {
   id: string;
   video_id: string;
   video_title?: string;
   title: string;
   hook_text: string | null;
+  hook_options?: string[];
   description: string | null;
   hashtags: string[];
   start_seconds: number;
@@ -201,6 +227,7 @@ export interface ClipItem {
   reason?: string | null;
   score_breakdown?: ClipScoreBreakdown;
   transcript_excerpt?: string;
+  transcript_words?: TranscriptWord[];
   analysis_engine?: string | null;
   content_style?: string | null;
   language_mode?: string | null;
@@ -208,11 +235,14 @@ export interface ClipItem {
   thumbnail_path?: string | null;
   subtitle_path?: string | null;
   render_layout?: RenderLayout | null;
+  crop_x?: number | null;
+  tracking_mode?: string | null;
   encoder_used?: string | null;
   resolution?: string | null;
   file_size_bytes?: number | null;
   rendered_at?: string | null;
   render_error?: string | null;
+  sound_effects?: ClipSoundEffect[];
   has_file?: boolean;
   has_thumbnail?: boolean;
   has_subtitles?: boolean;

@@ -18,6 +18,7 @@ from ..database import (
     list_clips,
     update_clip,
 )
+from ..services.hook_service import suggest_hooks_from_transcript
 from ..services.job_manager import job_manager
 from ..services.storage_service import remove_clip_artifacts
 from ..validators import ValidationError, resolve_confined_path, sanitize_filename, validate_identifier
@@ -26,19 +27,43 @@ from ..validators import ValidationError, resolve_confined_path, sanitize_filena
 router = APIRouter(prefix="/api/clips", tags=["clips"])
 
 
+class WordTimestampPayload(BaseModel):
+    word: str = Field(min_length=1, max_length=64)
+    start: float = Field(ge=0.0, le=3600.0)
+    end: float = Field(ge=0.0, le=3600.0)
+
+
+class SoundEffectItemPayload(BaseModel):
+    asset_id: str = Field(min_length=6, max_length=64)
+    name: str | None = Field(default=None, max_length=120)
+    start_seconds: float = Field(ge=0.0, le=3600.0)
+    volume: float = Field(default=0.4, ge=0.0, le=1.5)
+
+
 class ClipUpdatePayload(BaseModel):
     title: str | None = Field(default=None, min_length=1, max_length=180)
     hook_text: str | None = Field(default=None, max_length=160)
+    hook_options: list[str] | None = Field(default=None, max_length=3)
     description: str | None = Field(default=None, max_length=800)
     hashtags: list[str] | None = None
+    transcript_excerpt: str | None = Field(default=None, max_length=4000)
+    transcript_words: list[WordTimestampPayload] | None = Field(default=None, max_length=600)
+    sound_effects: list[SoundEffectItemPayload] | None = Field(default=None, max_length=10)
+    crop_x: float | None = Field(default=None, ge=0.0, le=1.0)
     status: Literal["draft", "approved", "ready"] | None = None
+
+
+class SuggestHooksPayload(BaseModel):
+    transcript_excerpt: str | None = Field(default=None, max_length=4000)
 
 
 class RenderClipPayload(BaseModel):
     layout: Literal["smart_crop", "blur_fit"] | None = None
+    crop_x: float | None = Field(default=None, ge=0.0, le=1.0)
     burn_subtitles: bool | None = None
     include_hook: bool | None = None
     dynamic_zoom: bool | None = None
+    sound_effects: list[SoundEffectItemPayload] | None = Field(default=None, max_length=10)
 
 
 @router.get("")
@@ -95,7 +120,7 @@ def trigger_clip_render(clip_id: str, payload: RenderClipPayload | None = None) 
     if not video or not video.get("file_path"):
         raise HTTPException(status_code=409, detail="Source video file is unavailable.")
 
-    opts = payload.model_dump(exclude_none=True) if payload else {}
+    opts = payload.model_dump(exclude_unset=True) if payload else {}
     job = create_job(
         clip["video_id"],
         "render_clip",
@@ -135,6 +160,34 @@ def trigger_batch_render(video_id: str, payload: RenderClipPayload | None = None
         created_jobs.append(job)
 
     return {"video_id": video_id, "jobs": created_jobs}
+
+
+@router.post("/{clip_id}/suggest-hooks")
+def suggest_clip_hooks(clip_id: str, payload: SuggestHooksPayload | None = None) -> dict:
+    try:
+        validate_identifier(clip_id, "clip ID")
+    except ValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    clip = get_clip(clip_id)
+    if not clip:
+        raise HTTPException(status_code=404, detail="Clip not found.")
+    source_text = (
+        payload.transcript_excerpt
+        if payload and payload.transcript_excerpt is not None
+        else str(clip.get("transcript_excerpt") or "")
+    )
+    options = suggest_hooks_from_transcript(source_text, max_options=3)
+    if options:
+        update_clip(clip_id, hook_options=options)
+    return {
+        "clip_id": clip_id,
+        "hook_options": options,
+        "message": (
+            f"Suggested {len(options)} hook option{'s' if len(options) != 1 else ''} grounded in the clip transcript."
+            if options
+            else "No transcript text available yet. Add or transcribe subtitle text first, or write your own hook."
+        ),
+    }
 
 
 @router.get("/{clip_id}")
@@ -277,13 +330,41 @@ def edit_clip(clip_id: str, payload: ClipUpdatePayload) -> dict:
     if not existing:
         raise HTTPException(status_code=404, detail="Clip not found.")
 
-    updates = {k: v for k, v in payload.model_dump().items() if v is not None}
+    updates = payload.model_dump(exclude_unset=True)
+    # Only drop keys explicitly omitted; allow crop_x=None to clear manual override back to auto tracking
+    updates = {k: v for k, v in updates.items() if v is not None or k == "crop_x"}
     if "hashtags" in updates:
         updates["hashtags"] = [
             (f"#{str(tag).lstrip('#').strip().replace(' ', '')}").lower()
             for tag in updates["hashtags"]
             if str(tag).strip()
         ][:10]
+    if "transcript_words" in updates and updates["transcript_words"] is not None:
+        cleaned_words = []
+        for w in updates["transcript_words"]:
+            tok = str(w.get("word") if isinstance(w, dict) else w.word).strip()
+            s_t = float(w.get("start") if isinstance(w, dict) else w.start)
+            e_t = float(w.get("end") if isinstance(w, dict) else w.end)
+            if tok and e_t > s_t:
+                cleaned_words.append({"word": tok, "start": round(s_t, 3), "end": round(e_t, 3)})
+        updates["transcript_words"] = cleaned_words[:600]
+    if "sound_effects" in updates and updates["sound_effects"] is not None:
+        cleaned_sfx = []
+        for s_item in updates["sound_effects"][:10]:
+            aid = str(s_item.get("asset_id") if isinstance(s_item, dict) else s_item.asset_id).strip()
+            try:
+                validate_identifier(aid, "sound effect ID")
+            except ValidationError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            cleaned_sfx.append(
+                {
+                    "asset_id": aid,
+                    "name": str((s_item.get("name") if isinstance(s_item, dict) else s_item.name) or "")[:120],
+                    "start_seconds": round(max(0.0, float(s_item.get("start_seconds") if isinstance(s_item, dict) else s_item.start_seconds)), 2),
+                    "volume": round(max(0.0, min(1.5, float(s_item.get("volume") if isinstance(s_item, dict) else s_item.volume))), 2),
+                }
+            )
+        updates["sound_effects"] = cleaned_sfx
     updated = update_clip(clip_id, **updates)
     return {"clip": updated}
 
