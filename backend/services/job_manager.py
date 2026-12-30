@@ -225,6 +225,8 @@ class JobManager:
                         has_audio=bool(video.get("has_audio")),
                         sound_effects=resolved_sfx,
                         language_mode=str(app_settings.get("whisper_language") or "en"),
+                        whisper_model=str(app_settings.get("whisper_model") or "small"),
+                        whisper_compute_type=str(app_settings.get("whisper_compute_type") or "int8_float16"),
                         on_progress=_on_render,
                         should_cancel=lambda: self._is_cancelled(job_id),
                     )
@@ -233,22 +235,30 @@ class JobManager:
                     raise
 
                 quality_report = rendered.get("quality_report") or {}
-                update_clip(
-                    clip_id,
-                    status="ready",
-                    file_path=rendered["file_path"],
-                    thumbnail_path=rendered["thumbnail_path"],
-                    subtitle_path=rendered["subtitle_path"],
-                    render_layout=rendered["render_layout"],
-                    tracking_mode=rendered["tracking_mode"],
-                    encoder_used=rendered["encoder_used"],
-                    resolution=rendered["resolution"],
-                    file_size_bytes=rendered["file_size_bytes"],
-                    rendered_at=utc_now_iso(),
-                    render_error=None,
-                    quality_report=quality_report,
-                    needs_manual_review=bool(rendered.get("needs_manual_review")),
-                )
+                clip_updates: dict[str, Any] = {
+                    "status": "ready",
+                    "file_path": rendered["file_path"],
+                    "thumbnail_path": rendered["thumbnail_path"],
+                    "subtitle_path": rendered["subtitle_path"],
+                    "render_layout": rendered["render_layout"],
+                    "tracking_mode": rendered["tracking_mode"],
+                    "encoder_used": rendered["encoder_used"],
+                    "resolution": rendered["resolution"],
+                    "file_size_bytes": rendered["file_size_bytes"],
+                    "rendered_at": utc_now_iso(),
+                    "render_error": None,
+                    "quality_report": quality_report,
+                    "needs_manual_review": bool(rendered.get("needs_manual_review")),
+                }
+                if rendered.get("repaired_transcript_excerpt"):
+                    clip_updates["transcript_excerpt"] = rendered["repaired_transcript_excerpt"]
+                if rendered.get("repaired_transcript_words"):
+                    clip_updates["transcript_words"] = rendered["repaired_transcript_words"]
+                if rendered.get("repaired_hook_text"):
+                    clip_updates["hook_text"] = rendered["repaired_hook_text"]
+                if rendered.get("repaired_hook_options"):
+                    clip_updates["hook_options"] = rendered["repaired_hook_options"]
+                update_clip(clip_id, **clip_updates)
                 sfx_note = f", {rendered.get('sfx_count', 0)} SFX" if rendered.get("sfx_count") else ""
                 trim_notes: list[str] = []
                 if rendered.get("black_bars_trimmed"):

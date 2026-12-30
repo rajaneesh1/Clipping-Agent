@@ -20,12 +20,16 @@ from typing import Any, Callable
 from ..config import settings
 from .crop_service import build_crop_x_expression, detect_crop_keyframes
 from .ffprobe_service import extract_thumbnail, probe_video
+from .hook_service import suggest_hooks_from_transcript
 from .quality_validator import (
     detect_black_borders,
     detect_leading_trailing_dead_air,
+    detect_speech_presence,
     validate_exported_clip,
+    verify_burned_overlay_in_mp4,
 )
 from .subtitle_service import escape_ffmpeg_filter_path, write_clip_subtitles
+from .whisper_service import WhisperUnavailableError, is_whisper_installed, transcribe_clip_audio_window
 
 
 OUT_WIDTH = 1080
@@ -70,6 +74,28 @@ def is_nvenc_usable() -> bool:
     return _NVENC_CACHE
 
 
+def _build_base_frame_filter(
+    *,
+    layout: str,
+    crop_x_expr: str = "clip((iw-ow)*0.5000,0,iw-ow)",
+    border_crop_filter: str | None = None,
+) -> str:
+    """Single-stream base 1080x1920 vertical framing filter (without subtitle burn-in)."""
+    pre_crop = f"{border_crop_filter}," if border_crop_filter else ""
+    if layout == "blur_fit":
+        return (
+            f"split=2[bg_in][fg_in];"
+            f"[bg_in]{pre_crop}scale={OUT_WIDTH}:{OUT_HEIGHT}:force_original_aspect_ratio=increase,"
+            f"crop={OUT_WIDTH}:{OUT_HEIGHT},gblur=sigma=24[bg];"
+            f"[fg_in]{pre_crop}scale={OUT_WIDTH}:{OUT_HEIGHT}:force_original_aspect_ratio=decrease[fg];"
+            f"[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1"
+        )
+    return (
+        f"{pre_crop}scale={OUT_WIDTH}:{OUT_HEIGHT}:force_original_aspect_ratio=increase,"
+        f"crop={OUT_WIDTH}:{OUT_HEIGHT}:x='{crop_x_expr}':y=(ih-oh)/2,setsar=1"
+    )
+
+
 def _build_filter_complex(
     *,
     layout: str,
@@ -77,6 +103,7 @@ def _build_filter_complex(
     ass_path: Path | None,
     crop_x_expr: str = "clip((iw-ow)*0.5000,0,iw-ow)",
     border_crop_filter: str | None = None,
+    subtitle_filter_name: str = "ass",
 ) -> str:
     """Compose FFmpeg filter_complex graph for 1080x1920 output."""
     pre_crop = f"{border_crop_filter}," if border_crop_filter else ""
@@ -110,16 +137,14 @@ def _build_filter_complex(
 
     if ass_path and ass_path.is_file():
         escaped = escape_ffmpeg_filter_path(ass_path)
-        stages.append(f"[{chain_label}]ass='{escaped}'[vout]")
-        chain_label = "vout"
+        fname = "subtitles" if subtitle_filter_name == "subtitles" else "ass"
+        if fname == "subtitles":
+            stages.append(f"[{chain_label}]subtitles=filename='{escaped}'[subbed]")
+        else:
+            stages.append(f"[{chain_label}]ass='{escaped}'[subbed]")
+        stages.append("[subbed]format=yuv420p[vout]")
     else:
         stages.append(f"[{chain_label}]format=yuv420p[vout]")
-        chain_label = "vout"
-
-    if chain_label == "vout" and ass_path and ass_path.is_file():
-        # Ensure yuv420p pixel format for universal Shorts/Reels playback compatibility
-        stages[-1] = stages[-1].replace("[vout]", "[subbed]")
-        stages.append("[subbed]format=yuv420p[vout]")
 
     return ";".join(stages)
 
@@ -185,6 +210,10 @@ def render_clip_to_vertical_mp4(
     sound_effects: list[dict[str, Any]] | None = None,
     trim_dead_air: bool = True,
     language_mode: str = "en",
+    whisper_model: str = "small",
+    whisper_compute_type: str = "int8_float16",
+    auto_transcribe: bool = True,
+    require_subtitles_and_hook: bool = True,
     on_progress: Callable[[float, str], None] | None = None,
     should_cancel: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
@@ -239,17 +268,97 @@ def render_clip_to_vertical_mp4(
     temp_mp4 = settings.clips_dir / f"{clip_id}.tmp.mp4"
     thumb_jpg = settings.thumbnails_dir / f"{clip_id}.jpg"
 
-    transcript_excerpt = str(clip.get("transcript_excerpt") or "")
+    transcript_excerpt = str(clip.get("transcript_excerpt") or "").strip()
+    repaired_transcript: str | None = None
+    repaired_words: list[dict[str, Any]] | None = None
+    repaired_hook_text: str | None = None
+    repaired_hook_options: list[str] | None = None
+    transcription_error: str | None = None
+
+    speech_info = (
+        detect_speech_presence(source_path, start_sec, duration_sec)
+        if has_audio
+        else {"has_audio_activity": False, "mean_volume_db": None, "max_volume_db": None, "non_silent_seconds": 0.0}
+    )
+    speech_detected = bool(speech_info.get("has_audio_activity"))
+
+    # Auto-repair Step A: Missing transcript on a clip that actually has spoken audio
+    if burn_subtitles and not transcript_excerpt and speech_detected and auto_transcribe:
+        if is_whisper_installed():
+            if on_progress:
+                on_progress(2.0, "Auto-repairing missing subtitles via faster-whisper...")
+            try:
+                tx_res = transcribe_clip_audio_window(
+                    source_path,
+                    start_sec,
+                    duration_sec,
+                    model_size=whisper_model,
+                    hardware_mode=hardware_mode,
+                    compute_type=whisper_compute_type,
+                    language_mode=language_mode,
+                    should_cancel=should_cancel,
+                )
+                if tx_res.get("transcript_excerpt"):
+                    transcript_excerpt = str(tx_res["transcript_excerpt"]).strip()
+                    shifted_words = tx_res.get("transcript_words") or []
+                    repaired_transcript = transcript_excerpt
+                    repaired_words = shifted_words
+            except InterruptedError:
+                raise
+            except (WhisperUnavailableError, Exception) as exc:
+                transcription_error = str(exc)
+                print(
+                    f"[ClipAgent ERROR] {clip_id} auto-transcription failed: {transcription_error}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        else:
+            transcription_error = (
+                "faster-whisper is not installed in the Python environment. "
+                "Install it in your Windows .venv ('pip install faster-whisper') and re-run."
+            )
+            print(f"[ClipAgent ERROR] {clip_id}: {transcription_error}", file=sys.stderr, flush=True)
+
+    # Strict pre-render gate: fail immediately if mandatory subtitles cannot be generated for spoken audio
+    if (
+        require_subtitles_and_hook
+        and burn_subtitles
+        and speech_detected
+        and not transcript_excerpt
+    ):
+        detail = transcription_error or (
+            "Audio contains speech/activity, but zero subtitle dialogue could be transcribed."
+        )
+        raise RuntimeError(f"Mandatory subtitle validation FAILED: {detail}")
+
+    # Auto-repair Step B: Missing opening hook when real dialogue exists
+    effective_hook = str(clip.get("hook_text") or "").strip()
+    if include_hook and not effective_hook and transcript_excerpt:
+        auto_hooks = suggest_hooks_from_transcript(transcript_excerpt, max_options=3)
+        if auto_hooks:
+            effective_hook = auto_hooks[0]
+            repaired_hook_text = effective_hook
+            repaired_hook_options = auto_hooks
+
     sub_info = write_clip_subtitles(
         output_dir=settings.clips_dir,
         clip_id=clip_id,
         transcript_excerpt=transcript_excerpt,
         duration_seconds=duration_sec,
         word_timestamps=shifted_words,
-        hook_text=clip.get("hook_text"),
+        hook_text=effective_hook or None,
         burn_subtitles=burn_subtitles,
         include_hook=include_hook,
     )
+
+    if require_subtitles_and_hook and burn_subtitles and (speech_detected or transcript_excerpt) and int(sub_info["cue_count"]) <= 0:
+        raise RuntimeError(
+            "Mandatory subtitle validation FAILED: Captions enabled, but zero subtitle cues were generated."
+        )
+    if require_subtitles_and_hook and include_hook and (speech_detected or transcript_excerpt) and not sub_info["has_hook"]:
+        raise RuntimeError(
+            "Mandatory opening hook validation FAILED: Could not generate a transcript-grounded opening hook for the first 2 seconds."
+        )
 
     use_nvenc = hardware_mode in {"nvidia_cuda", "auto"} and is_nvenc_usable()
     encoder = "h264_nvenc" if use_nvenc else "libx264"
@@ -298,160 +407,235 @@ def render_clip_to_vertical_mp4(
         )
     valid_sfx = valid_sfx[:10]
 
-    filter_complex = _build_filter_complex(
-        layout=effective_layout,
-        dynamic_zoom=dynamic_zoom,
-        ass_path=sub_info["ass_path"],
-        crop_x_expr=crop_x_expr,
-        border_crop_filter=border_crop_filter,
-    )
-    if valid_sfx:
-        audio_graph = _build_sfx_audio_filter(
-            has_audio=has_audio,
-            sfx_items=valid_sfx,
-            duration_sec=duration_sec,
+    # Pick sample timestamps strictly inside the hook window (0..2s) and first subtitle cue
+    cues_list = list(sub_info.get("cues") or [])
+    sub_sample_t: float | None = None
+    if burn_subtitles and cues_list:
+        first_cue = cues_list[0]
+        sub_sample_t = round((float(first_cue["start"]) + float(first_cue["end"])) / 2.0, 3)
+        sub_sample_t = max(0.05, min(max(0.1, duration_sec - 0.1), sub_sample_t))
+
+    hook_sample_t = round(min(0.6, max(0.15, float(sub_info.get("hook_end_seconds") or 2.0) * 0.45)), 3)
+    baseline_filter = (
+        _build_base_frame_filter(
+            layout=effective_layout,
+            crop_x_expr=crop_x_expr,
+            border_crop_filter=border_crop_filter,
         )
-        filter_complex = f"{filter_complex};{audio_graph}"
-
-    cmd = ["ffmpeg", "-y", "-nostdin", "-hide_banner", "-progress", "pipe:1", "-nostats"]
-    if ffmpeg_threads > 0:
-        cmd.extend(["-threads", str(ffmpeg_threads)])
-
-    cmd.extend(
-        [
-            "-ss",
-            f"{start_sec:.2f}",
-            "-t",
-            f"{duration_sec:.2f}",
-            "-i",
-            str(source_path),
-        ]
+        if crop_keyframes_count == 0
+        else None
     )
-    for item in valid_sfx:
-        cmd.extend(["-i", item["file_path"]])
 
-    cmd.extend(["-filter_complex", filter_complex, "-map", "[vout]"])
+    def _encode_attempt(sub_filter_name: str, progress_label_suffix: str = "") -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+        fc = _build_filter_complex(
+            layout=effective_layout,
+            dynamic_zoom=dynamic_zoom,
+            ass_path=sub_info["ass_path"],
+            crop_x_expr=crop_x_expr,
+            border_crop_filter=border_crop_filter,
+            subtitle_filter_name=sub_filter_name,
+        )
+        if valid_sfx:
+            audio_graph = _build_sfx_audio_filter(
+                has_audio=has_audio,
+                sfx_items=valid_sfx,
+                duration_sec=duration_sec,
+            )
+            fc = f"{fc};{audio_graph}"
 
-    expect_audio = bool(has_audio or valid_sfx)
-    if valid_sfx:
-        cmd.extend(["-map", "[aout]", "-c:a", "aac", "-b:a", "160k", "-ar", "48000"])
-    elif has_audio:
+        cmd = ["ffmpeg", "-y", "-nostdin", "-hide_banner", "-progress", "pipe:1", "-nostats"]
+        if ffmpeg_threads > 0:
+            cmd.extend(["-threads", str(ffmpeg_threads)])
+
         cmd.extend(
             [
-                "-map",
-                "0:a:0?",
-                "-af",
-                "loudnorm=I=-16:TP=-1.5:LRA=11",
-                "-c:a",
-                "aac",
-                "-b:a",
-                "160k",
-                "-ar",
-                "48000",
+                "-ss",
+                f"{start_sec:.2f}",
+                "-t",
+                f"{duration_sec:.2f}",
+                "-i",
+                str(source_path),
             ]
         )
-    else:
-        cmd.append("-an")
+        for item in valid_sfx:
+            cmd.extend(["-i", item["file_path"]])
 
-    if use_nvenc:
-        cmd.extend(["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "23", "-b:v", "0"])
-    else:
-        cmd.extend(["-c:v", "libx264", "-preset", "fast", "-crf", "22"])
+        cmd.extend(["-filter_complex", fc, "-map", "[vout]"])
 
-    # Preserve natural skin tones with explicit BT.709 color tags (no artificial color grading)
-    cmd.extend(
-        [
-            "-colorspace",
-            "bt709",
-            "-color_primaries",
-            "bt709",
-            "-color_trc",
-            "bt709",
-            "-max_muxing_queue_size",
-            "1024",
-            "-movflags",
-            "+faststart",
-            "-r",
-            "30",
-            str(temp_mp4),
+        expect_audio_local = bool(has_audio or valid_sfx)
+        if valid_sfx:
+            cmd.extend(["-map", "[aout]", "-c:a", "aac", "-b:a", "160k", "-ar", "48000"])
+        elif has_audio:
+            cmd.extend(
+                [
+                    "-map",
+                    "0:a:0?",
+                    "-af",
+                    "loudnorm=I=-16:TP=-1.5:LRA=11",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "160k",
+                    "-ar",
+                    "48000",
+                ]
+            )
+        else:
+            cmd.append("-an")
+
+        if use_nvenc:
+            cmd.extend(["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "23", "-b:v", "0"])
+        else:
+            cmd.extend(["-c:v", "libx264", "-preset", "fast", "-crf", "22"])
+
+        # Preserve natural skin tones with explicit BT.709 color tags (no artificial color grading)
+        cmd.extend(
+            [
+                "-colorspace",
+                "bt709",
+                "-color_primaries",
+                "bt709",
+                "-color_trc",
+                "bt709",
+                "-max_muxing_queue_size",
+                "1024",
+                "-movflags",
+                "+faststart",
+                "-r",
+                "30",
+                str(temp_mp4),
+            ]
+        )
+
+        if on_progress:
+            on_progress(6.0, f"Encoding 1080×1920 MP4 with {encoder} ({effective_layout}){progress_label_suffix}...")
+
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+            shell=False,
+        )
+
+        stderr_chunks: list[str] = []
+        try:
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                if should_cancel and should_cancel():
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                    temp_mp4.unlink(missing_ok=True)
+                    raise InterruptedError("Clip render cancelled by user.")
+
+                clean = line.strip()
+                if clean.startswith("out_time_ms="):
+                    raw_ms = clean.split("=", 1)[1].strip()
+                    if raw_ms.isdigit():
+                        elapsed_sec = int(raw_ms) / 1_000_000.0
+                        pct = min(94.0, max(6.0, 6.0 + (elapsed_sec / max(0.5, duration_sec)) * 88.0))
+                        if on_progress:
+                            on_progress(
+                                round(pct, 1),
+                                f"Rendering frame {elapsed_sec:.1f}s / {duration_sec:.1f}s ({encoder}){progress_label_suffix}",
+                            )
+
+            stderr_output = proc.stderr.read() if proc.stderr else ""
+            if stderr_output:
+                stderr_chunks.append(stderr_output)
+            proc.wait()
+        finally:
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
+
+        if proc.returncode != 0 or not temp_mp4.is_file() or temp_mp4.stat().st_size == 0:
+            temp_mp4.unlink(missing_ok=True)
+            err_tail = "".join(stderr_chunks).strip()[-360:] or "FFmpeg clip export failed."
+            msg = f"FFmpeg render error ({sub_filter_name}): {err_tail}"
+            print(f"[ClipAgent ERROR] {clip_id}: {msg}", file=sys.stderr, flush=True)
+            raise RuntimeError(msg)
+
+        try:
+            verified_local = verify_rendered_clip(temp_mp4, expect_audio=expect_audio_local)
+        except Exception as exc:
+            temp_mp4.unlink(missing_ok=True)
+            print(f"[ClipAgent ERROR] {clip_id} ffprobe check failed: {exc}", file=sys.stderr, flush=True)
+            raise
+
+        overlay_local = verify_burned_overlay_in_mp4(
+            temp_mp4,
+            source_path=source_path if baseline_filter else None,
+            source_start_seconds=start_sec,
+            baseline_filter=baseline_filter,
+            check_subtitle=bool(burn_subtitles and int(sub_info["cue_count"]) > 0 and sub_sample_t is not None),
+            subtitle_sample_time=sub_sample_t,
+            check_hook=bool(include_hook and sub_info["has_hook"]),
+            hook_sample_time=hook_sample_t,
+        )
+
+        qr_local = validate_exported_clip(
+            temp_mp4,
+            meta=verified_local,
+            expect_audio=expect_audio_local,
+            tracking_mode=tracking_mode,
+            face_detected_ratio=face_detected_ratio,
+            burn_subtitles=burn_subtitles,
+            include_hook=include_hook,
+            has_hook=bool(sub_info["has_hook"]),
+            hook_text=effective_hook or None,
+            cue_count=int(sub_info["cue_count"]),
+            srt_path=sub_info["srt_path"],
+            transcript_excerpt=transcript_excerpt,
+            language_mode=language_mode,
+            speech_detected=speech_detected,
+            overlay_check=overlay_local,
+            used_artificial_voice=False,
+            watermark_removed=False,
+        )
+        return verified_local, overlay_local, qr_local
+
+    expect_audio = bool(has_audio or valid_sfx)
+    verified, overlay_check, quality_report = _encode_attempt("ass")
+    auto_repair_retried = False
+    filter_used = "ass"
+
+    # Auto-repair Step C: if subtitles or opening hook were not visible in decoded MP4 frames,
+    # automatically re-export once using FFmpeg's `subtitles=` filter fallback.
+    sub_or_hook_failed = any(
+        c["key"] in {"subtitle_presence", "opening_hook"} and c["status"] == "fail"
+        for c in (quality_report.get("checks") or [])
+    )
+    if sub_or_hook_failed and sub_info["ass_path"] and sub_info["ass_path"].is_file():
+        print(
+            f"[ClipAgent WARN] {clip_id}: overlay visibility check failed on 'ass' pass; auto-retrying export with 'subtitles=' filter.",
+            file=sys.stderr,
+            flush=True,
+        )
+        auto_repair_retried = True
+        filter_used = "subtitles"
+        verified, overlay_check, quality_report = _encode_attempt("subtitles", " [auto-repair retry]")
+
+    # Strict final gate: NEVER silently mark a clip Ready when mandatory subtitles or opening hook failed!
+    if require_subtitles_and_hook:
+        fatal_checks = [
+            c
+            for c in (quality_report.get("checks") or [])
+            if c["key"] in {"speech_transcription", "subtitle_presence", "opening_hook"}
+            and c["status"] == "fail"
         ]
-    )
+        if fatal_checks:
+            temp_mp4.unlink(missing_ok=True)
+            reasons = "; ".join(f"{c['label']}: {c['detail']}" for c in fatal_checks)
+            msg = f"Export rejected by mandatory validation — {reasons}"
+            print(f"[ClipAgent ERROR] {clip_id}: {msg}", file=sys.stderr, flush=True)
+            raise RuntimeError(msg)
 
-    if on_progress:
-        on_progress(6.0, f"Encoding 1080×1920 MP4 with {encoder} ({effective_layout})...")
-
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        bufsize=1,
-        shell=False,
-    )
-
-    stderr_chunks: list[str] = []
-    try:
-        assert proc.stdout is not None
-        for line in proc.stdout:
-            if should_cancel and should_cancel():
-                proc.terminate()
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                temp_mp4.unlink(missing_ok=True)
-                raise InterruptedError("Clip render cancelled by user.")
-
-            clean = line.strip()
-            if clean.startswith("out_time_ms="):
-                raw_ms = clean.split("=", 1)[1].strip()
-                if raw_ms.isdigit():
-                    elapsed_sec = int(raw_ms) / 1_000_000.0
-                    pct = min(94.0, max(6.0, 6.0 + (elapsed_sec / max(0.5, duration_sec)) * 88.0))
-                    if on_progress:
-                        on_progress(
-                            round(pct, 1),
-                            f"Rendering frame {elapsed_sec:.1f}s / {duration_sec:.1f}s ({encoder})",
-                        )
-
-        stderr_output = proc.stderr.read() if proc.stderr else ""
-        if stderr_output:
-            stderr_chunks.append(stderr_output)
-        proc.wait()
-    finally:
-        if proc.stdout:
-            proc.stdout.close()
-        if proc.stderr:
-            proc.stderr.close()
-
-    if proc.returncode != 0 or not temp_mp4.is_file() or temp_mp4.stat().st_size == 0:
-        temp_mp4.unlink(missing_ok=True)
-        err_tail = "".join(stderr_chunks).strip()[-360:] or "FFmpeg clip export failed."
-        msg = f"FFmpeg render error: {err_tail}"
-        print(f"[ClipAgent ERROR] {clip_id}: {msg}", file=sys.stderr, flush=True)
-        raise RuntimeError(msg)
-
-    # Verify exported container strictly with ffprobe before replacing output MP4
-    try:
-        verified = verify_rendered_clip(temp_mp4, expect_audio=expect_audio)
-    except Exception as exc:
-        temp_mp4.unlink(missing_ok=True)
-        print(f"[ClipAgent ERROR] {clip_id} ffprobe check failed: {exc}", file=sys.stderr, flush=True)
-        raise
-
-    quality_report = validate_exported_clip(
-        temp_mp4,
-        meta=verified,
-        expect_audio=expect_audio,
-        tracking_mode=tracking_mode,
-        face_detected_ratio=face_detected_ratio,
-        burn_subtitles=burn_subtitles,
-        cue_count=int(sub_info["cue_count"]),
-        transcript_excerpt=transcript_excerpt,
-        language_mode=language_mode,
-        used_artificial_voice=False,
-        watermark_removed=False,
-    )
     if quality_report.get("needs_manual_review"):
         print(
             f"[ClipAgent REVIEW] {clip_id}: flagged checks={quality_report.get('flagged_checks')} ({quality_report.get('summary')})",
@@ -468,6 +652,8 @@ def render_clip_to_vertical_mp4(
         "subtitle_path": str(sub_info["srt_path"]) if sub_info["srt_path"] else None,
         "file_size_bytes": output_mp4.stat().st_size,
         "encoder_used": encoder,
+        "subtitle_filter_used": filter_used,
+        "auto_repair_retried": auto_repair_retried,
         "render_layout": effective_layout,
         "tracking_mode": tracking_mode,
         "crop_keyframes_count": crop_keyframes_count,
@@ -485,6 +671,13 @@ def render_clip_to_vertical_mp4(
         "cue_count": sub_info["cue_count"],
         "subtitle_timing_mode": sub_info["timing_mode"],
         "has_hook": sub_info["has_hook"],
+        "hook_text_used": effective_hook or None,
+        "repaired_transcript_excerpt": repaired_transcript,
+        "repaired_transcript_words": repaired_words,
+        "repaired_hook_text": repaired_hook_text,
+        "repaired_hook_options": repaired_hook_options,
+        "overlay_verification": overlay_check,
+        "speech_detected": speech_detected,
         "quality_report": quality_report,
         "needs_manual_review": bool(quality_report.get("needs_manual_review")),
     }

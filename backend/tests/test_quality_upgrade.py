@@ -109,14 +109,18 @@ class QualityUpgradeTests(unittest.TestCase):
             {
                 "subject_visibility",
                 "aspect_ratio",
+                "speech_transcription",
                 "subtitle_presence",
+                "opening_hook",
                 "black_borders",
                 "audio_sync",
                 "campaign_compliance",
             },
         )
         self.assertEqual(check_map["aspect_ratio"], "pass")
+        self.assertEqual(check_map["speech_transcription"], "pass")
         self.assertEqual(check_map["subtitle_presence"], "pass")
+        self.assertEqual(check_map["opening_hook"], "pass")
         self.assertEqual(check_map["black_borders"], "pass")
         self.assertEqual(check_map["audio_sync"], "pass")
         self.assertEqual(check_map["campaign_compliance"], "pass")
@@ -183,6 +187,13 @@ class QualityUpgradeTests(unittest.TestCase):
         self.assertTrue(missing_subs["needs_manual_review"])
         self.assertIn("subtitle_presence", missing_subs["flagged_checks"])
 
+        valid_srt = self.tmp_dir / "valid.srt"
+        valid_srt.write_text(
+            "1\n00:00:00,050 --> 00:00:00,750\nHello friends today\n\n"
+            "2\n00:00:00,750 --> 00:00:01,450\nwe will talk\n",
+            encoding="utf-8",
+        )
+
         hindi_warn = validate_exported_clip(
             src,
             meta=meta,
@@ -190,7 +201,11 @@ class QualityUpgradeTests(unittest.TestCase):
             tracking_mode="face_track",
             face_detected_ratio=0.8,
             burn_subtitles=True,
+            include_hook=True,
+            has_hook=True,
+            hook_text="Namaste dosto",
             cue_count=2,
+            srt_path=valid_srt,
             transcript_excerpt="नमस्ते दोस्तों आज हम बात करेंगे",
             language_mode="en",
         )
@@ -205,7 +220,11 @@ class QualityUpgradeTests(unittest.TestCase):
             tracking_mode="face_track",
             face_detected_ratio=0.8,
             burn_subtitles=True,
+            include_hook=True,
+            has_hook=True,
+            hook_text="Hello friends today",
             cue_count=2,
+            srt_path=valid_srt,
             transcript_excerpt="Hello friends today we will talk",
             language_mode="en",
         )

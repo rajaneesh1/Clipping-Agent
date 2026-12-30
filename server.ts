@@ -1419,7 +1419,15 @@ function writeClipSubtitlesNode(
   burnSubtitles: boolean,
   includeHook: boolean,
   wordTimestamps?: unknown
-): { srtPath: string | null; assPath: string | null; timingMode: string; cueCount: number } {
+): {
+  srtPath: string | null;
+  assPath: string | null;
+  timingMode: string;
+  cueCount: number;
+  cues: CaptionCueNode[];
+  hasHook: boolean;
+  hookEndSeconds: number;
+} {
   fs.mkdirSync(CLIPS_DIR, { recursive: true });
   let cues: CaptionCueNode[] = [];
   let timingMode = 'none';
@@ -1451,6 +1459,8 @@ function writeClipSubtitlesNode(
   }
 
   const safeHook = includeHook && hookText ? escapeAssTextNode(hookText) : '';
+  const hasHook = Boolean(safeHook);
+  const hookEndSeconds = hasHook ? Math.min(Math.max(0.5, durationSeconds), 2.0) : 0;
   let assPath: string | null = null;
   if (cues.length > 0 || safeHook) {
     assPath = path.join(CLIPS_DIR, `${clipId}.ass`);
@@ -1472,8 +1482,7 @@ function writeClipSubtitlesNode(
       'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
     ];
     if (safeHook) {
-      const hookEnd = Math.min(Math.max(0.5, durationSeconds), 2.0);
-      lines.push(`Dialogue: 2,${formatAssTimeNode(0)},${formatAssTimeNode(hookEnd)},Hook,,0,0,0,,${safeHook}`);
+      lines.push(`Dialogue: 2,${formatAssTimeNode(0)},${formatAssTimeNode(hookEndSeconds)},Hook,,0,0,0,,${safeHook}`);
     }
     for (const c of cues) {
       if (c.words && c.words.length > 0) {
@@ -1496,7 +1505,260 @@ function writeClipSubtitlesNode(
     }
     fs.writeFileSync(assPath, lines.join('\n') + '\n', 'utf-8');
   }
-  return { srtPath, assPath, timingMode, cueCount: cues.length };
+  return { srtPath, assPath, timingMode, cueCount: cues.length, cues, hasHook, hookEndSeconds };
+}
+
+function validateSrtFileNode(
+  srtPath: string | null,
+  durationSeconds: number,
+  toleranceSeconds = 0.6
+): { valid: boolean; cueCount: number; issues: string[] } {
+  if (!srtPath || !fs.existsSync(srtPath)) {
+    return { valid: false, cueCount: 0, issues: ['SRT subtitle file is missing.'] };
+  }
+  const raw = fs.readFileSync(srtPath, 'utf-8').trim();
+  if (!raw) {
+    return { valid: false, cueCount: 0, issues: ['SRT subtitle file is empty.'] };
+  }
+  const timeRe = /^(\d{2}):(\d{2}):(\d{2}),(\d{3})\s*-->\s*(\d{2}):(\d{2}):(\d{2}),(\d{3})$/;
+  const toMs = (h: string, m: string, s: string, ms: string) =>
+    (Number(h) * 3600 + Number(m) * 60 + Number(s)) * 1000 + Number(ms);
+  const blocks = raw.split(/\r?\n\s*\r?\n/).map((b) => b.trim()).filter(Boolean);
+  const issues: string[] = [];
+  let prevStartMs = -1;
+  let validCount = 0;
+  const maxAllowedMs = Math.round(Math.max(0.5, durationSeconds + toleranceSeconds) * 1000);
+
+  blocks.forEach((block, i) => {
+    const lines = block.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    if (lines.length < 3) {
+      issues.push(`Block ${i + 1} is malformed.`);
+      return;
+    }
+    const m = lines[1].match(timeRe);
+    if (!m) {
+      issues.push(`Block ${i + 1} has invalid timestamp line.`);
+      return;
+    }
+    const startMs = toMs(m[1], m[2], m[3], m[4]);
+    const endMs = toMs(m[5], m[6], m[7], m[8]);
+    const text = lines.slice(2).join(' ').trim();
+    if (!text) {
+      issues.push(`Block ${i + 1} has empty text.`);
+      return;
+    }
+    if (endMs <= startMs) {
+      issues.push(`Block ${i + 1} end <= start.`);
+      return;
+    }
+    if (startMs < prevStartMs) {
+      issues.push(`Block ${i + 1} timestamps not monotonic.`);
+      return;
+    }
+    if (durationSeconds > 0.4 && endMs > maxAllowedMs) {
+      issues.push(`Block ${i + 1} exceeds clip duration.`);
+      return;
+    }
+    prevStartMs = startMs;
+    validCount += 1;
+  });
+
+  if (validCount === 0 && issues.length === 0) issues.push('No valid cues found.');
+  return { valid: validCount > 0 && issues.length === 0, cueCount: validCount, issues };
+}
+
+function checkHookSubtitleSeparationNode(canvasHeight = 1920): { overlaps: boolean; gapPx: number } {
+  const hookBottom = 240 + Math.floor(68 * 3.1) + 40;
+  const captionTop = canvasHeight - 380 - Math.floor(78 * 3.1) - 30;
+  const gapPx = captionTop - hookBottom;
+  return { overlaps: gapPx <= 40, gapPx };
+}
+
+async function detectSpeechPresenceNode(
+  sourcePath: string,
+  startSec: number,
+  durationSec: number
+): Promise<{ hasAudioActivity: boolean; meanDb: number | null; maxDb: number | null; nonSilentSec: number }> {
+  try {
+    const { stderr } = await execFileAsync(
+      'ffmpeg',
+      [
+        '-nostdin',
+        '-hide_banner',
+        '-ss',
+        Math.max(0, startSec).toFixed(2),
+        '-t',
+        Math.max(0.4, durationSec).toFixed(2),
+        '-i',
+        sourcePath,
+        '-vn',
+        '-af',
+        'volumedetect,silencedetect=noise=-45dB:d=0.4',
+        '-f',
+        'null',
+        '-',
+      ],
+      { timeout: 25000, maxBuffer: 4 * 1024 * 1024 }
+    );
+    const out = stderr || '';
+    const meanM = out.match(/mean_volume:\s*(-?[0-9.]+)\s*dB/);
+    const maxM = out.match(/max_volume:\s*(-?[0-9.]+)\s*dB/);
+    const meanDb = meanM ? Number(meanM[1]) : null;
+    const maxDb = maxM ? Number(maxM[1]) : null;
+    const starts = [...out.matchAll(/silence_start:\s*([0-9.]+)/g)].map((m) => Number(m[1]));
+    const ends = [...out.matchAll(/silence_end:\s*([0-9.]+)/g)].map((m) => Number(m[1]));
+    let silentTotal = 0;
+    starts.forEach((st, idx) => {
+      const en = idx < ends.length ? ends[idx] : durationSec;
+      silentTotal += Math.max(0, Math.min(durationSec, en) - Math.max(0, st));
+    });
+    const nonSilentSec = Math.max(0, durationSec - silentTotal);
+    const hasAudioActivity =
+      maxDb !== null && maxDb > -38 && (meanDb === null || meanDb > -52) && nonSilentSec >= 0.25;
+    return { hasAudioActivity, meanDb, maxDb, nonSilentSec: Number(nonSilentSec.toFixed(2)) };
+  } catch {
+    return { hasAudioActivity: false, meanDb: null, maxDb: null, nonSilentSec: 0 };
+  }
+}
+
+async function extractGrayBandNode(
+  videoPath: string,
+  timeSec: number,
+  bandY: number,
+  bandH: number,
+  preFilter?: string | null,
+  ssOffset = 0
+): Promise<Buffer | null> {
+  const width = 1080;
+  const expected = width * bandH;
+  const vf = preFilter ? `${preFilter},crop=${width}:${bandH}:0:${bandY},format=gray` : `crop=${width}:${bandH}:0:${bandY},format=gray`;
+  const ss = Math.max(0, (preFilter ? ssOffset : 0) + timeSec).toFixed(3);
+  try {
+    const out = await new Promise<Buffer>((resolve, reject) => {
+      const child = spawn(
+        'ffmpeg',
+        ['-nostdin', '-hide_banner', '-loglevel', 'error', '-ss', ss, '-i', videoPath, '-vf', vf, '-frames:v', '1', '-f', 'rawvideo', '-pix_fmt', 'gray', '-'],
+        { stdio: ['ignore', 'pipe', 'ignore'] }
+      );
+      const chunks: Buffer[] = [];
+      const timer = setTimeout(() => {
+        child.kill();
+        reject(new Error('timeout'));
+      }, 15000);
+      child.stdout.on('data', (c: Buffer) => chunks.push(c));
+      child.on('error', (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+      child.on('close', (code) => {
+        clearTimeout(timer);
+        if (code !== 0) return reject(new Error(`exit ${code}`));
+        resolve(Buffer.concat(chunks));
+      });
+    });
+    return out.length >= expected ? out.subarray(0, expected) : null;
+  } catch {
+    return null;
+  }
+}
+
+function measureOverlayPixelsNode(rendered: Buffer, baseline: Buffer | null): { changedPixels: number; brightTextPixels: number } {
+  const n = rendered.length;
+  let changed = 0;
+  let bright = 0;
+  if (baseline && baseline.length === n) {
+    for (let i = 0; i < n; i += 2) {
+      const r = rendered[i];
+      const b = baseline[i];
+      if (Math.abs(r - b) >= 40) {
+        changed += 1;
+        if (r >= 220) bright += 1;
+      }
+    }
+    return { changedPixels: changed * 2, brightTextPixels: bright * 2 };
+  }
+  const stride = 1080;
+  const rows = Math.floor(n / stride);
+  for (let y = 2; y < rows - 2; y += 2) {
+    const off = y * stride;
+    for (let x = 2; x < stride - 2; x += 2) {
+      if (rendered[off + x] >= 220) {
+        if (
+          rendered[off + Math.max(0, x - 6)] <= 45 ||
+          rendered[off + Math.min(stride - 1, x + 6)] <= 45 ||
+          rendered[Math.max(0, y - 6) * stride + x] <= 45 ||
+          rendered[Math.min(rows - 1, y + 6) * stride + x] <= 45
+        ) {
+          bright += 1;
+        }
+      }
+    }
+  }
+  return { changedPixels: 0, brightTextPixels: bright * 4 };
+}
+
+interface OverlayCheckResult {
+  subtitle_checked: boolean;
+  subtitle_visible: boolean;
+  subtitle_sample_time: number | null;
+  subtitle_bright_pixels: number;
+  hook_checked: boolean;
+  hook_visible: boolean;
+  hook_sample_time: number | null;
+  hook_bright_pixels: number;
+}
+
+async function verifyBurnedOverlayNode(
+  mp4Path: string,
+  params: {
+    sourcePath?: string | null;
+    sourceStartSec?: number;
+    baselineFilter?: string | null;
+    checkSubtitle: boolean;
+    subtitleSampleTime: number | null;
+    checkHook: boolean;
+    hookSampleTime: number;
+  }
+): Promise<OverlayCheckResult> {
+  const res: OverlayCheckResult = {
+    subtitle_checked: params.checkSubtitle,
+    subtitle_visible: !params.checkSubtitle,
+    subtitle_sample_time: params.subtitleSampleTime,
+    subtitle_bright_pixels: 0,
+    hook_checked: params.checkHook,
+    hook_visible: !params.checkHook,
+    hook_sample_time: params.checkHook ? params.hookSampleTime : null,
+    hook_bright_pixels: 0,
+  };
+  if (params.checkSubtitle && params.subtitleSampleTime !== null) {
+    const rendered = await extractGrayBandNode(mp4Path, params.subtitleSampleTime, 1140, 440);
+    const baseline =
+      params.sourcePath && params.baselineFilter
+        ? await extractGrayBandNode(params.sourcePath, params.subtitleSampleTime, 1140, 440, params.baselineFilter, params.sourceStartSec || 0)
+        : null;
+    if (rendered) {
+      const m = measureOverlayPixelsNode(rendered, baseline);
+      res.subtitle_bright_pixels = m.brightTextPixels;
+      res.subtitle_visible = m.brightTextPixels >= 120 || (baseline !== null && m.changedPixels >= 600 && m.brightTextPixels >= 40);
+    } else {
+      res.subtitle_visible = false;
+    }
+  }
+  if (params.checkHook) {
+    const rendered = await extractGrayBandNode(mp4Path, params.hookSampleTime, 200, 380);
+    const baseline =
+      params.sourcePath && params.baselineFilter
+        ? await extractGrayBandNode(params.sourcePath, params.hookSampleTime, 200, 380, params.baselineFilter, params.sourceStartSec || 0)
+        : null;
+    if (rendered) {
+      const m = measureOverlayPixelsNode(rendered, baseline);
+      res.hook_bright_pixels = m.brightTextPixels;
+      res.hook_visible = m.brightTextPixels >= 120 || (baseline !== null && m.changedPixels >= 600 && m.brightTextPixels >= 40);
+    } else {
+      res.hook_visible = false;
+    }
+  }
+  return res;
 }
 
 let cachedNvencUsable: boolean | null = null;
@@ -1751,12 +2013,21 @@ async function validateExportedClipNode(
     expectAudio: boolean;
     trackingMode: string;
     burnSubtitles: boolean;
+    includeHook: boolean;
+    hasHook: boolean;
+    hookText: string | null;
     cueCount: number;
+    srtPath: string | null;
     transcriptExcerpt: string;
     languageMode: string;
+    speechDetected: boolean;
+    overlayCheck: OverlayCheckResult | null;
   }
 ): Promise<QualityReport> {
   const checks: QualityCheck[] = [];
+  const durationSec = Number(params.meta.duration_seconds || 0);
+  const hasTranscript = Boolean((params.transcriptExcerpt || '').trim());
+  const speechExpected = params.speechDetected || hasTranscript;
 
   // 1. Subject visibility
   if (params.trackingMode === 'manual_override') {
@@ -1802,20 +2073,63 @@ async function validateExportedClipNode(
     });
   }
 
-  // 3. Subtitle presence & English sanity check
+  // 3. Speech transcription
+  if (params.burnSubtitles) {
+    if (hasTranscript) {
+      checks.push({
+        key: 'speech_transcription',
+        label: 'Speech transcription',
+        status: 'pass',
+        detail: `Transcript ready (${params.transcriptExcerpt.trim().split(/\s+/).length} words) for captioning.`,
+      });
+    } else if (speechExpected) {
+      checks.push({
+        key: 'speech_transcription',
+        label: 'Speech transcription',
+        status: 'fail',
+        detail: 'Audio/speech detected but no transcript exists. Run local faster-whisper backend or enter subtitle text.',
+      });
+    } else {
+      checks.push({
+        key: 'speech_transcription',
+        label: 'Speech transcription',
+        status: 'warn',
+        detail: 'No active speech detected in this clip window.',
+      });
+    }
+  }
+
+  // 4. Subtitle presence, SRT validity & decoded-MP4 pixel visibility
+  const srtCheck = validateSrtFileNode(params.srtPath, durationSec);
   if (!params.burnSubtitles) {
     checks.push({
       key: 'subtitle_presence',
       label: 'Subtitle presence',
       status: 'warn',
-      detail: 'Subtitles were turned off for this export.',
+      detail: 'Subtitles were explicitly turned off for this export.',
     });
-  } else if (params.cueCount <= 0) {
+  } else if (params.cueCount <= 0 || !srtCheck.valid) {
+    if (speechExpected || params.cueCount > 0) {
+      checks.push({
+        key: 'subtitle_presence',
+        label: 'Subtitle presence',
+        status: 'fail',
+        detail: !srtCheck.valid ? srtCheck.issues.slice(0, 2).join('; ') : 'Captions enabled, but zero subtitle cues were generated.',
+      });
+    } else {
+      checks.push({
+        key: 'subtitle_presence',
+        label: 'Subtitle presence',
+        status: 'warn',
+        detail: 'No spoken dialogue detected; no subtitles required.',
+      });
+    }
+  } else if (params.overlayCheck && params.overlayCheck.subtitle_checked && !params.overlayCheck.subtitle_visible) {
     checks.push({
       key: 'subtitle_presence',
       label: 'Subtitle presence',
       status: 'fail',
-      detail: 'Captions enabled, but zero subtitle cues were generated. Transcribe or enter subtitle text before posting.',
+      detail: `SRT has ${params.cueCount} cues, but burned subtitle text was NOT visible in decoded MP4 frame at ${params.overlayCheck.subtitle_sample_time}s.`,
     });
   } else if (params.languageMode === 'en' && /[\u0900-\u097F]/.test(params.transcriptExcerpt || '')) {
     checks.push({
@@ -1825,11 +2139,58 @@ async function validateExportedClipNode(
       detail: `${params.cueCount} cue(s) burned, but non-English script detected while English mode is active.`,
     });
   } else {
+    const vis = params.overlayCheck?.subtitle_visible && params.overlayCheck?.subtitle_checked
+      ? `, verified visible at ${params.overlayCheck.subtitle_sample_time}s (${params.overlayCheck.subtitle_bright_pixels} text px)`
+      : '';
     checks.push({
       key: 'subtitle_presence',
       label: 'Subtitle presence',
       status: 'pass',
-      detail: `${params.cueCount} safe-area subtitle cue(s) burned into video.`,
+      detail: `${params.cueCount} valid safe-area subtitle cue(s) burned into MP4${vis}.`,
+    });
+  }
+
+  // 5. Opening hook (0-2s), non-overlap & pixel visibility
+  const sep = checkHookSubtitleSeparationNode(h || 1920);
+  if (!params.includeHook) {
+    checks.push({
+      key: 'opening_hook',
+      label: 'Opening hook (0–2s)',
+      status: 'warn',
+      detail: 'Opening hook overlay was turned off for this export.',
+    });
+  } else if (!params.hasHook || !(params.hookText || '').trim()) {
+    checks.push({
+      key: 'opening_hook',
+      label: 'Opening hook (0–2s)',
+      status: speechExpected ? 'fail' : 'warn',
+      detail: speechExpected
+        ? 'Opening hook is missing for a clip with speech. Provide transcript or hook text.'
+        : 'No spoken dialogue available to derive an opening hook.',
+    });
+  } else if (sep.overlaps) {
+    checks.push({
+      key: 'opening_hook',
+      label: 'Opening hook (0–2s)',
+      status: 'fail',
+      detail: `Opening hook overlaps subtitle safe zone (gap=${sep.gapPx}px).`,
+    });
+  } else if (params.overlayCheck && params.overlayCheck.hook_checked && !params.overlayCheck.hook_visible) {
+    checks.push({
+      key: 'opening_hook',
+      label: 'Opening hook (0–2s)',
+      status: 'fail',
+      detail: `Opening hook was NOT visible in decoded MP4 frame at ${params.overlayCheck.hook_sample_time}s.`,
+    });
+  } else {
+    const hvis = params.overlayCheck?.hook_visible && params.overlayCheck?.hook_checked
+      ? `, verified visible at ${params.overlayCheck.hook_sample_time}s (${params.overlayCheck.hook_bright_pixels} text px)`
+      : '';
+    checks.push({
+      key: 'opening_hook',
+      label: 'Opening hook (0–2s)',
+      status: 'pass',
+      detail: `Hook burned in 0–2s band (clear of subtitles, gap=${sep.gapPx}px)${hvis}.`,
     });
   }
 
@@ -2062,16 +2423,45 @@ async function runRenderClipJob(jobId: string): Promise<void> {
       }
     }
 
-    const { srtPath, assPath, timingMode, cueCount } = writeClipSubtitlesNode(
+    const transcriptExcerpt = (clip.transcript_excerpt || '').trim();
+    const speechInfo = video.has_audio
+      ? await detectSpeechPresenceNode(video.file_path, startSec, durationSec)
+      : { hasAudioActivity: false, meanDb: null, maxDb: null, nonSilentSec: 0 };
+    const speechDetected = speechInfo.hasAudioActivity;
+
+    if (burnSubtitles && speechDetected && !transcriptExcerpt) {
+      throw new Error(
+        'Mandatory subtitle validation FAILED: Audio contains speech, but no transcript is available. Run local Windows faster-whisper backend to transcribe or enter subtitle text before exporting.'
+      );
+    }
+
+    let effectiveHook = (clip.hook_text || '').trim();
+    let repairedHookOptions: string[] | null = null;
+    if (includeHook && !effectiveHook && transcriptExcerpt) {
+      const autoHooks = suggestHooksFromTranscriptNode(transcriptExcerpt, 3);
+      if (autoHooks.length > 0) {
+        effectiveHook = autoHooks[0];
+        repairedHookOptions = autoHooks;
+      }
+    }
+
+    const { srtPath, assPath, timingMode, cueCount, cues, hasHook, hookEndSeconds } = writeClipSubtitlesNode(
       clip.id,
-      clip.transcript_excerpt || '',
+      transcriptExcerpt,
       durationSec,
-      clip.hook_text,
+      effectiveHook || null,
       burnSubtitles,
       includeHook,
       shiftedWords
     );
     void timingMode;
+
+    if (burnSubtitles && (speechDetected || transcriptExcerpt) && cueCount <= 0) {
+      throw new Error('Mandatory subtitle validation FAILED: Captions enabled, but zero subtitle cues were generated.');
+    }
+    if (includeHook && (speechDetected || transcriptExcerpt) && !hasHook) {
+      throw new Error('Mandatory opening hook validation FAILED: Could not derive a transcript-grounded opening hook.');
+    }
 
     const useNvenc = (s.hardware_mode === 'nvidia_cuda' || s.hardware_mode === 'auto') && (await checkNvencUsableNode());
     const encoder = useNvenc ? 'h264_nvenc' : 'libx264';
@@ -2081,6 +2471,7 @@ async function runRenderClipJob(jobId: string): Promise<void> {
 
     let trackingMode = 'blur_fit';
     let cropXExpr = 'clip((iw-ow)*0.5000,0,iw-ow)';
+    let usedKeyframes = false;
     if (layout === 'smart_crop') {
       if (manualCropX !== null) {
         trackingMode = 'manual_override';
@@ -2096,32 +2487,9 @@ async function runRenderClipJob(jobId: string): Promise<void> {
         });
         const track = await detectMotionCropNode(video.file_path, startSec, durationSec);
         trackingMode = track.mode;
+        usedKeyframes = track.keyframes.length > 1;
         cropXExpr = buildCropXExpressionNode(track.keyframes);
       }
-    }
-
-    const stages: string[] = [];
-    if (layout === 'blur_fit') {
-      stages.push(
-        `[0:v]${preCrop}split=2[bg_in][fg_in]`,
-        '[bg_in]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,gblur=sigma=24[bg]',
-        '[fg_in]scale=1080:1920:force_original_aspect_ratio=decrease[fg]',
-        '[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1[framed]'
-      );
-    } else {
-      stages.push(`[0:v]${preCrop}scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920:x='${cropXExpr}':y=(ih-oh)/2,setsar=1[framed]`);
-    }
-    let lastLabel = 'framed';
-    if (dynamicZoom) {
-      stages.push(
-        `[${lastLabel}]scale=iw*(1+0.07*pow(sin(t*0.35)\\,2)):ih*(1+0.07*pow(sin(t*0.35)\\,2)):eval=frame,crop=1080:1920[zoomed]`
-      );
-      lastLabel = 'zoomed';
-    }
-    if (assPath && fs.existsSync(assPath)) {
-      stages.push(`[${lastLabel}]ass='${escapeFfmpegFilterPathNode(assPath)}'[subbed]`, '[subbed]format=yuv420p[vout]');
-    } else {
-      stages.push(`[${lastLabel}]format=yuv420p[vout]`);
     }
 
     const requestedSfx = Array.isArray(opts.sound_effects)
@@ -2148,129 +2516,205 @@ async function runRenderClipJob(jobId: string): Promise<void> {
       });
     }
 
-    if (resolvedSfx.length > 0) {
-      const sfxLabels: string[] = [];
-      resolvedSfx.forEach((item, idx) => {
-        const inputIdx = idx + 1;
-        const delayMs = Math.max(0, Math.round(item.start_seconds * 1000));
-        const label = `sfx${idx}`;
-        stages.push(
-          `[${inputIdx}:a:0]aformat=sample_rates=48000:channel_layouts=stereo,volume=${item.volume.toFixed(3)},adelay=${delayMs}|${delayMs}[${label}]`
-        );
-        sfxLabels.push(`[${label}]`);
-      });
-      if (sfxLabels.length === 1) {
-        stages.push(`${sfxLabels[0]}apad=whole_dur=${durationSec.toFixed(2)},atrim=0:${durationSec.toFixed(2)}[sfx_bus]`);
-      } else {
-        stages.push(
-          `${sfxLabels.join('')}amix=inputs=${sfxLabels.length}:duration=longest:dropout_transition=0:normalize=0,apad=whole_dur=${durationSec.toFixed(2)},atrim=0:${durationSec.toFixed(2)}[sfx_bus]`
-        );
-      }
-      if (video.has_audio) {
-        stages.push('[0:a:0]aformat=sample_rates=48000:channel_layouts=stereo,asplit=2[speech_main][speech_sc]');
-        stages.push('[sfx_bus][speech_sc]sidechaincompress=threshold=0.03:ratio=6:attack=15:release=250:makeup=1[sfx_ducked]');
-        stages.push('[speech_main][sfx_ducked]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,loudnorm=I=-16:TP=-1.5:LRA=11[aout]');
-      } else {
-        stages.push('[sfx_bus]loudnorm=I=-16:TP=-1.5:LRA=11[aout]');
-      }
-    }
-
+    const subSampleTime =
+      burnSubtitles && cues.length > 0
+        ? Number(Math.max(0.05, Math.min(Math.max(0.1, durationSec - 0.1), (cues[0].start + cues[0].end) / 2)).toFixed(3))
+        : null;
+    const hookSampleTime = Number(Math.min(0.6, Math.max(0.15, (hookEndSeconds || 2) * 0.45)).toFixed(3));
+    const baselineFilter =
+      !usedKeyframes && layout === 'smart_crop'
+        ? `${preCrop}scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920:x='${cropXExpr}':y=(ih-oh)/2,setsar=1`
+        : null;
     const expectAudio = Boolean(video.has_audio || resolvedSfx.length > 0);
-    const args = ['-y', '-hide_banner', '-progress', 'pipe:1', '-nostats'];
-    if (s.ffmpeg_threads > 0) args.push('-threads', String(s.ffmpeg_threads));
-    args.push('-ss', startSec.toFixed(2), '-t', durationSec.toFixed(2), '-i', video.file_path);
-    for (const item of resolvedSfx) {
-      args.push('-i', item.file_path);
-    }
-    args.push('-filter_complex', stages.join(';'), '-map', '[vout]');
 
-    if (resolvedSfx.length > 0) {
-      args.push('-map', '[aout]', '-c:a', 'aac', '-b:a', '160k', '-ar', '48000');
-    } else if (video.has_audio) {
-      args.push('-map', '0:a:0?', '-af', 'loudnorm=I=-16:TP=-1.5:LRA=11', '-c:a', 'aac', '-b:a', '160k', '-ar', '48000');
-    } else {
-      args.push('-an');
-    }
-    if (useNvenc) {
-      args.push('-c:v', 'h264_nvenc', '-preset', 'p4', '-cq', '23', '-b:v', '0');
-    } else {
-      args.push('-c:v', 'libx264', '-preset', 'fast', '-crf', '22');
-    }
-    args.push('-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-movflags', '+faststart', '-r', '30', tmpMp4);
+    const runAttempt = async (subFilterName: 'ass' | 'subtitles', suffix = '') => {
+      const stages: string[] = [];
+      if (layout === 'blur_fit') {
+        stages.push(
+          `[0:v]${preCrop}split=2[bg_in][fg_in]`,
+          '[bg_in]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,gblur=sigma=24[bg]',
+          '[fg_in]scale=1080:1920:force_original_aspect_ratio=decrease[fg]',
+          '[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1[framed]'
+        );
+      } else {
+        stages.push(`[0:v]${preCrop}scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920:x='${cropXExpr}':y=(ih-oh)/2,setsar=1[framed]`);
+      }
+      let lastLabel = 'framed';
+      if (dynamicZoom) {
+        stages.push(
+          `[${lastLabel}]scale=iw*(1+0.07*pow(sin(t*0.35)\\,2)):ih*(1+0.07*pow(sin(t*0.35)\\,2)):eval=frame,crop=1080:1920[zoomed]`
+        );
+        lastLabel = 'zoomed';
+      }
+      if (assPath && fs.existsSync(assPath)) {
+        const escaped = escapeFfmpegFilterPathNode(assPath);
+        const fExpr = subFilterName === 'subtitles' ? `subtitles=filename='${escaped}'` : `ass='${escaped}'`;
+        stages.push(`[${lastLabel}]${fExpr}[subbed]`, '[subbed]format=yuv420p[vout]');
+      } else {
+        stages.push(`[${lastLabel}]format=yuv420p[vout]`);
+      }
 
-    patchJob(jobId, {
-      status: 'running',
-      stage: 'Rendering 9:16 MP4',
-      progress_percent: 8,
-      started_at: nowIso(),
-      error_message: null,
-      detail_message: `Encoding 1080×1920 MP4 via ${encoder} (${layout})...`,
-    });
-
-    await new Promise<void>((resolve, reject) => {
-      const proc = spawn('ffmpeg', args, { shell: false });
-      let errTail = '';
-      proc.stdout.on('data', (chunk: Buffer) => {
-        if (cancelledJobs.has(jobId)) {
-          proc.kill('SIGTERM');
-          return;
+      if (resolvedSfx.length > 0) {
+        const sfxLabels: string[] = [];
+        resolvedSfx.forEach((item, idx) => {
+          const inputIdx = idx + 1;
+          const delayMs = Math.max(0, Math.round(item.start_seconds * 1000));
+          const label = `sfx${idx}`;
+          stages.push(
+            `[${inputIdx}:a:0]aformat=sample_rates=48000:channel_layouts=stereo,volume=${item.volume.toFixed(3)},adelay=${delayMs}|${delayMs}[${label}]`
+          );
+          sfxLabels.push(`[${label}]`);
+        });
+        if (sfxLabels.length === 1) {
+          stages.push(`${sfxLabels[0]}apad=whole_dur=${durationSec.toFixed(2)},atrim=0:${durationSec.toFixed(2)}[sfx_bus]`);
+        } else {
+          stages.push(
+            `${sfxLabels.join('')}amix=inputs=${sfxLabels.length}:duration=longest:dropout_transition=0:normalize=0,apad=whole_dur=${durationSec.toFixed(2)},atrim=0:${durationSec.toFixed(2)}[sfx_bus]`
+          );
         }
-        for (const line of chunk.toString('utf-8').split(/\r?\n/)) {
-          if (line.startsWith('out_time_ms=')) {
-            const rawMs = Number(line.split('=', 2)[1]);
-            if (Number.isFinite(rawMs) && rawMs >= 0) {
-              const elapsed = rawMs / 1_000_000;
-              const pct = Math.min(94, Math.max(8, 8 + (elapsed / durationSec) * 86));
-              patchJob(jobId, {
-                progress_percent: Number(pct.toFixed(1)),
-                detail_message: `Rendering ${elapsed.toFixed(1)}s / ${durationSec.toFixed(1)}s (${encoder})`,
-              });
+        if (video.has_audio) {
+          stages.push('[0:a:0]aformat=sample_rates=48000:channel_layouts=stereo,asplit=2[speech_main][speech_sc]');
+          stages.push('[sfx_bus][speech_sc]sidechaincompress=threshold=0.03:ratio=6:attack=15:release=250:makeup=1[sfx_ducked]');
+          stages.push('[speech_main][sfx_ducked]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,loudnorm=I=-16:TP=-1.5:LRA=11[aout]');
+        } else {
+          stages.push('[sfx_bus]loudnorm=I=-16:TP=-1.5:LRA=11[aout]');
+        }
+      }
+
+      const args = ['-y', '-hide_banner', '-progress', 'pipe:1', '-nostats'];
+      if (s.ffmpeg_threads > 0) args.push('-threads', String(s.ffmpeg_threads));
+      args.push('-ss', startSec.toFixed(2), '-t', durationSec.toFixed(2), '-i', video.file_path!);
+      for (const item of resolvedSfx) {
+        args.push('-i', item.file_path);
+      }
+      args.push('-filter_complex', stages.join(';'), '-map', '[vout]');
+
+      if (resolvedSfx.length > 0) {
+        args.push('-map', '[aout]', '-c:a', 'aac', '-b:a', '160k', '-ar', '48000');
+      } else if (video.has_audio) {
+        args.push('-map', '0:a:0?', '-af', 'loudnorm=I=-16:TP=-1.5:LRA=11', '-c:a', 'aac', '-b:a', '160k', '-ar', '48000');
+      } else {
+        args.push('-an');
+      }
+      if (useNvenc) {
+        args.push('-c:v', 'h264_nvenc', '-preset', 'p4', '-cq', '23', '-b:v', '0');
+      } else {
+        args.push('-c:v', 'libx264', '-preset', 'fast', '-crf', '22');
+      }
+      args.push('-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-movflags', '+faststart', '-r', '30', tmpMp4);
+
+      patchJob(jobId, {
+        status: 'running',
+        stage: 'Rendering 9:16 MP4',
+        progress_percent: 8,
+        started_at: nowIso(),
+        error_message: null,
+        detail_message: `Encoding 1080×1920 MP4 via ${encoder} (${layout})${suffix}...`,
+      });
+
+      await new Promise<void>((resolve, reject) => {
+        const proc = spawn('ffmpeg', args, { shell: false });
+        let errTail = '';
+        proc.stdout.on('data', (chunk: Buffer) => {
+          if (cancelledJobs.has(jobId)) {
+            proc.kill('SIGTERM');
+            return;
+          }
+          for (const line of chunk.toString('utf-8').split(/\r?\n/)) {
+            if (line.startsWith('out_time_ms=')) {
+              const rawMs = Number(line.split('=', 2)[1]);
+              if (Number.isFinite(rawMs) && rawMs >= 0) {
+                const elapsed = rawMs / 1_000_000;
+                const pct = Math.min(94, Math.max(8, 8 + (elapsed / durationSec) * 86));
+                patchJob(jobId, {
+                  progress_percent: Number(pct.toFixed(1)),
+                  detail_message: `Rendering ${elapsed.toFixed(1)}s / ${durationSec.toFixed(1)}s (${encoder})${suffix}`,
+                });
+              }
             }
           }
-        }
+        });
+        proc.stderr.on('data', (chunk: Buffer) => {
+          errTail = (errTail + chunk.toString('utf-8')).slice(-400);
+        });
+        proc.on('error', reject);
+        proc.on('close', (code) => {
+          if (cancelledJobs.has(jobId)) return reject(new Error('CANCELLED'));
+          if (code !== 0 || !fs.existsSync(tmpMp4)) return reject(new Error(errTail.trim() || 'FFmpeg clip export failed.'));
+          resolve();
+        });
       });
-      proc.stderr.on('data', (chunk: Buffer) => {
-        errTail = (errTail + chunk.toString('utf-8')).slice(-400);
-      });
-      proc.on('error', reject);
-      proc.on('close', (code) => {
-        if (cancelledJobs.has(jobId)) return reject(new Error('CANCELLED'));
-        if (code !== 0 || !fs.existsSync(tmpMp4)) return reject(new Error(errTail.trim() || 'FFmpeg clip export failed.'));
-        resolve();
-      });
-    });
 
-    const verified = await probeVideo(tmpMp4);
-    const verifyIssues: string[] = [];
-    if (verified.width !== 1080 || verified.height !== 1920) {
-      verifyIssues.push(`expected 1080x1920, got ${verified.width}x${verified.height}`);
-    }
-    if ((verified.video_codec || '').toLowerCase() !== 'h264') {
-      verifyIssues.push(`expected video codec h264, got ${verified.video_codec}`);
-    }
-    if (expectAudio) {
-      if (!verified.has_audio) {
-        verifyIssues.push('expected AAC audio track, got no audio stream');
-      } else if ((verified.audio_codec || '').toLowerCase() !== 'aac') {
-        verifyIssues.push(`expected audio codec aac, got ${verified.audio_codec}`);
+      const verifiedLocal = await probeVideo(tmpMp4);
+      const verifyIssues: string[] = [];
+      if (verifiedLocal.width !== 1080 || verifiedLocal.height !== 1920) {
+        verifyIssues.push(`expected 1080x1920, got ${verifiedLocal.width}x${verifiedLocal.height}`);
       }
-    }
-    if (!verified.duration_seconds || verified.duration_seconds < 0.4) {
-      verifyIssues.push(`unexpected short duration (${verified.duration_seconds ?? 0}s)`);
-    }
-    if (verifyIssues.length > 0) {
-      throw new Error(`Export verification failed (${verifyIssues.join('; ')}).`);
+      if ((verifiedLocal.video_codec || '').toLowerCase() !== 'h264') {
+        verifyIssues.push(`expected video codec h264, got ${verifiedLocal.video_codec}`);
+      }
+      if (expectAudio) {
+        if (!verifiedLocal.has_audio) {
+          verifyIssues.push('expected AAC audio track, got no audio stream');
+        } else if ((verifiedLocal.audio_codec || '').toLowerCase() !== 'aac') {
+          verifyIssues.push(`expected audio codec aac, got ${verifiedLocal.audio_codec}`);
+        }
+      }
+      if (!verifiedLocal.duration_seconds || verifiedLocal.duration_seconds < 0.4) {
+        verifyIssues.push(`unexpected short duration (${verifiedLocal.duration_seconds ?? 0}s)`);
+      }
+      if (verifyIssues.length > 0) {
+        throw new Error(`Export verification failed (${verifyIssues.join('; ')}).`);
+      }
+
+      const overlayLocal = await verifyBurnedOverlayNode(tmpMp4, {
+        sourcePath: baselineFilter ? video.file_path : null,
+        sourceStartSec: startSec,
+        baselineFilter,
+        checkSubtitle: Boolean(burnSubtitles && cueCount > 0 && subSampleTime !== null),
+        subtitleSampleTime: subSampleTime,
+        checkHook: Boolean(includeHook && hasHook),
+        hookSampleTime,
+      });
+
+      const qrLocal = await validateExportedClipNode(tmpMp4, {
+        meta: verifiedLocal,
+        expectAudio,
+        trackingMode,
+        burnSubtitles,
+        includeHook,
+        hasHook,
+        hookText: effectiveHook || null,
+        cueCount,
+        srtPath,
+        transcriptExcerpt,
+        languageMode: s.whisper_language || 'en',
+        speechDetected,
+        overlayCheck: overlayLocal,
+      });
+      return { verified: verifiedLocal, qualityReport: qrLocal };
+    };
+
+    let { verified, qualityReport } = await runAttempt('ass');
+    const subOrHookFailed = qualityReport.checks.some(
+      (c) => (c.key === 'subtitle_presence' || c.key === 'opening_hook') && c.status === 'fail'
+    );
+    if (subOrHookFailed && assPath && fs.existsSync(assPath)) {
+      console.warn(`[ClipAgent WARN] ${clip.id}: overlay check failed on 'ass' pass; auto-retrying with 'subtitles=' filter.`);
+      const retryRes = await runAttempt('subtitles', ' [auto-repair retry]');
+      verified = retryRes.verified;
+      qualityReport = retryRes.qualityReport;
     }
 
-    const qualityReport = await validateExportedClipNode(tmpMp4, {
-      meta: verified,
-      expectAudio,
-      trackingMode,
-      burnSubtitles,
-      cueCount,
-      transcriptExcerpt: clip.transcript_excerpt || '',
-      languageMode: s.whisper_language || 'en',
-    });
+    const fatalChecks = qualityReport.checks.filter(
+      (c) => (c.key === 'speech_transcription' || c.key === 'subtitle_presence' || c.key === 'opening_hook') && c.status === 'fail'
+    );
+    if (fatalChecks.length > 0) {
+      throw new Error(
+        `Export rejected by mandatory validation — ${fatalChecks.map((c) => `${c.label}: ${c.detail}`).join('; ')}`
+      );
+    }
+
     if (qualityReport.needs_manual_review) {
       console.warn(
         `[ClipAgent REVIEW] ${clip.id}: flagged checks=${qualityReport.flagged_checks.join(',')} (${qualityReport.summary})`
@@ -2297,6 +2741,12 @@ async function runRenderClipJob(jobId: string): Promise<void> {
         target.render_error = null;
         target.quality_report = qualityReport;
         target.needs_manual_review = qualityReport.needs_manual_review;
+        if (effectiveHook && !target.hook_text) {
+          target.hook_text = effectiveHook;
+        }
+        if (repairedHookOptions) {
+          target.hook_options = repairedHookOptions;
+        }
         target.updated_at = nowIso();
       }
     });

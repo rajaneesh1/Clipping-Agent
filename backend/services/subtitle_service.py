@@ -20,6 +20,17 @@ SAFE_MARGIN_RIGHT = 140
 SAFE_MARGIN_BOTTOM = 380
 CAPTION_FONT_SIZE = 78
 
+# Opening hook safe zone (top band, strictly separated from bottom captions & center face)
+HOOK_MARGIN_LEFT = 90
+HOOK_MARGIN_RIGHT = 110
+HOOK_MARGIN_TOP = 240
+HOOK_FONT_SIZE = 68
+HOOK_DURATION_SECONDS = 2.0
+
+_SRT_TIME_RE = re.compile(
+    r"^(\d{2}):(\d{2}):(\d{2}),(\d{3})\s*-->\s*(\d{2}):(\d{2}):(\d{2}),(\d{3})$"
+)
+
 
 def _srt_timestamp(seconds: float) -> str:
     ms_total = max(0, int(round(seconds * 1000)))
@@ -238,7 +249,7 @@ ScaledBorderAndShadow: yes
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
 Style: Caption,{font_name},{CAPTION_FONT_SIZE},&H00FFFFFF,&H0000E5FF,&H00000000,&H90000000,-1,0,0,0,100,100,0.5,0,1,6,3,2,{SAFE_MARGIN_LEFT},{SAFE_MARGIN_RIGHT},{SAFE_MARGIN_BOTTOM},1
-Style: Hook,{font_name},68,&H00FFFFFF,&H0000FFFF,&H00121212,&HB0000000,-1,0,0,0,100,100,0.5,0,3,18,0,8,90,110,240,1
+Style: Hook,{font_name},{HOOK_FONT_SIZE},&H00FFFFFF,&H0000FFFF,&H00121212,&HB0000000,-1,0,0,0,100,100,0.5,0,3,18,0,8,{HOOK_MARGIN_LEFT},{HOOK_MARGIN_RIGHT},{HOOK_MARGIN_TOP},1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -247,7 +258,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
     if hook_text and _escape_ass_text(hook_text):
         safe_hook = _escape_ass_text(hook_text)
-        hook_end = min(max(0.5, duration_seconds), 2.0)
+        hook_end = min(max(0.5, duration_seconds), HOOK_DURATION_SECONDS)
         lines.append(
             f"Dialogue: 2,{_ass_timestamp(0.0)},{_ass_timestamp(hook_end)},Hook,,0,0,0,,{safe_hook}\n"
         )
@@ -319,6 +330,7 @@ def write_clip_subtitles(
 
     ass_path: Path | None = None
     has_hook = bool(include_hook and hook_text and _escape_ass_text(hook_text))
+    hook_end_seconds = min(max(0.5, duration_seconds), HOOK_DURATION_SECONDS) if has_hook else 0.0
     if cues or has_hook:
         ass_file = output_dir / f"{clip_id}.ass"
         ass_text = build_ass_content(
@@ -332,9 +344,99 @@ def write_clip_subtitles(
     return {
         "srt_path": srt_path,
         "ass_path": ass_path,
+        "cues": cues,
         "cue_count": len(cues),
         "timing_mode": timing_mode,
         "has_hook": has_hook,
+        "hook_end_seconds": round(hook_end_seconds, 3),
+    }
+
+
+def _parse_srt_ms(h: str, m: str, s: str, ms: str) -> int:
+    return ((int(h) * 3600) + (int(m) * 60) + int(s)) * 1000 + int(ms)
+
+
+def validate_srt_file(
+    srt_path: Path | None,
+    duration_seconds: float,
+    *,
+    tolerance_seconds: float = 0.6,
+) -> dict[str, Any]:
+    """Strictly verify an SRT subtitle file exists, parses cleanly, and has valid monotonic cues."""
+    if not srt_path or not srt_path.is_file():
+        return {"valid": False, "cue_count": 0, "issues": ["SRT subtitle file is missing."], "cues": []}
+
+    raw = srt_path.read_text(encoding="utf-8", errors="replace").strip()
+    if not raw:
+        return {"valid": False, "cue_count": 0, "issues": ["SRT subtitle file is empty."], "cues": []}
+
+    blocks = [b.strip() for b in re.split(r"\r?\n\s*\r?\n", raw) if b.strip()]
+    issues: list[str] = []
+    parsed_cues: list[dict[str, Any]] = []
+    prev_start_ms = -1
+    max_allowed_ms = int(round(max(0.5, duration_seconds + tolerance_seconds) * 1000))
+
+    for block_idx, block in enumerate(blocks, start=1):
+        lines = [ln.strip() for ln in block.splitlines() if ln.strip()]
+        if len(lines) < 3:
+            issues.append(f"Block {block_idx} is malformed (fewer than 3 lines).")
+            continue
+        match = _SRT_TIME_RE.match(lines[1])
+        if not match:
+            issues.append(f"Block {block_idx} has invalid timestamp line: '{lines[1]}'.")
+            continue
+        g = match.groups()
+        start_ms = _parse_srt_ms(g[0], g[1], g[2], g[3])
+        end_ms = _parse_srt_ms(g[4], g[5], g[6], g[7])
+        text = " ".join(lines[2:]).strip()
+        if not text:
+            issues.append(f"Block {block_idx} has empty subtitle text.")
+            continue
+        if end_ms <= start_ms:
+            issues.append(f"Block {block_idx} end timestamp ({end_ms}ms) <= start ({start_ms}ms).")
+            continue
+        if start_ms < prev_start_ms:
+            issues.append(f"Block {block_idx} timestamps are not monotonic.")
+            continue
+        if duration_seconds > 0.4 and end_ms > max_allowed_ms:
+            issues.append(
+                f"Block {block_idx} ends at {end_ms / 1000.0:.2f}s beyond clip duration {duration_seconds:.2f}s."
+            )
+            continue
+        prev_start_ms = start_ms
+        parsed_cues.append(
+            {
+                "index": block_idx,
+                "start": round(start_ms / 1000.0, 3),
+                "end": round(end_ms / 1000.0, 3),
+                "text": text,
+            }
+        )
+
+    if not parsed_cues and not issues:
+        issues.append("No valid subtitle cues parsed from SRT file.")
+
+    return {
+        "valid": len(parsed_cues) > 0 and len(issues) == 0,
+        "cue_count": len(parsed_cues),
+        "issues": issues,
+        "cues": parsed_cues,
+    }
+
+
+def check_hook_subtitle_separation(canvas_height: int = 1920) -> dict[str, Any]:
+    """Verify the rendered ASS Hook band (top) and Caption band (bottom) never overlap."""
+    # Conservative 3-line height estimate including outline box padding
+    hook_top_px = HOOK_MARGIN_TOP
+    hook_bottom_px = HOOK_MARGIN_TOP + int(HOOK_FONT_SIZE * 3.1) + 40
+    caption_bottom_px = canvas_height - SAFE_MARGIN_BOTTOM
+    caption_top_px = caption_bottom_px - int(CAPTION_FONT_SIZE * 3.1) - 30
+    gap_px = caption_top_px - hook_bottom_px
+    return {
+        "overlaps": gap_px <= 40,
+        "gap_px": int(gap_px),
+        "hook_band_y": [int(hook_top_px), int(hook_bottom_px)],
+        "caption_band_y": [int(caption_top_px), int(caption_bottom_px)],
     }
 
 

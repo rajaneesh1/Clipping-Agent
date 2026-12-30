@@ -11,6 +11,7 @@ Combines:
 from __future__ import annotations
 
 import math
+import sys
 from pathlib import Path
 from typing import Any, Callable
 
@@ -308,8 +309,24 @@ def run_highlight_detection(
 
     transcript_segments: list[dict[str, Any]] = []
     whisper_info: dict[str, Any] = {"used": False, "reason": "faster-whisper not installed"}
+    has_ready_audio_chunks = any(
+        c.get("audio_ready") and c.get("audio_path") and Path(str(c.get("audio_path"))).is_file()
+        for c in chunks
+    )
 
-    if is_whisper_installed() and any(c.get("audio_ready") for c in chunks):
+    if not is_whisper_installed():
+        whisper_info = {
+            "used": False,
+            "reason": "faster-whisper is not installed in Python environment. Run 'pip install faster-whisper' inside .venv.",
+        }
+        print(f"[ClipAgent WARN] {whisper_info['reason']}", file=sys.stderr, flush=True)
+    elif not has_ready_audio_chunks:
+        whisper_info = {
+            "used": False,
+            "reason": "Audio chunk WAV files are missing. Re-run audio preparation before analyzing.",
+        }
+        print(f"[ClipAgent WARN] {whisper_info['reason']}", file=sys.stderr, flush=True)
+    else:
         lang_stage_label = (
             "Transcribing Speech (English)"
             if language_mode == "en"
@@ -344,7 +361,15 @@ def run_highlight_detection(
             "compute_type": tx_result["compute_type"],
             "detected_languages": tx_result["detected_languages"],
             "segment_count": len(transcript_segments),
+            "fallback_warning": tx_result.get("fallback_warning"),
+            "vad_retry_chunks": tx_result.get("vad_retry_chunks", 0),
         }
+        if not transcript_segments:
+            print(
+                "[ClipAgent WARN] faster-whisper completed with 0 transcript segments. Render pipeline will retry per clip.",
+                file=sys.stderr,
+                flush=True,
+            )
 
     if on_progress:
         on_progress(75.0, "Scoring Candidate Clips", "Building non-overlapping windows and ranking engagement signals...")
@@ -413,7 +438,7 @@ def run_highlight_detection(
             cand["engagement_score"] = final_score
             cand["title"] = llm["title"] or f"Highlight {idx + 1}"
             cand["hook_options"] = grounded_hooks
-            cand["hook_text"] = grounded_hooks[0] if grounded_hooks else (llm["hook_text"] or None)
+            cand["hook_text"] = grounded_hooks[0] if grounded_hooks else None
             cand["description"] = llm["description"] or None
             cand["hashtags"] = llm["hashtags"]
             cand["reason"] = llm["reason"] or _fallback_reason(cand["audio"], cand["visual"], content_style)
