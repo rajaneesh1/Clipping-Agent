@@ -20,6 +20,11 @@ from typing import Any, Callable
 from ..config import settings
 from .crop_service import build_crop_x_expression, detect_crop_keyframes
 from .ffprobe_service import extract_thumbnail, probe_video
+from .quality_validator import (
+    detect_black_borders,
+    detect_leading_trailing_dead_air,
+    validate_exported_clip,
+)
 from .subtitle_service import escape_ffmpeg_filter_path, write_clip_subtitles
 
 
@@ -71,12 +76,14 @@ def _build_filter_complex(
     dynamic_zoom: bool,
     ass_path: Path | None,
     crop_x_expr: str = "clip((iw-ow)*0.5000,0,iw-ow)",
+    border_crop_filter: str | None = None,
 ) -> str:
     """Compose FFmpeg filter_complex graph for 1080x1920 output."""
+    pre_crop = f"{border_crop_filter}," if border_crop_filter else ""
     if layout == "blur_fit":
         # Keep full landscape action sharp on a softly blurred vertical canvas
         base = (
-            f"[0:v]split=2[bg_in][fg_in];"
+            f"[0:v]{pre_crop}split=2[bg_in][fg_in];"
             f"[bg_in]scale={OUT_WIDTH}:{OUT_HEIGHT}:force_original_aspect_ratio=increase,"
             f"crop={OUT_WIDTH}:{OUT_HEIGHT},gblur=sigma=24[bg];"
             f"[fg_in]scale={OUT_WIDTH}:{OUT_HEIGHT}:force_original_aspect_ratio=decrease[fg];"
@@ -85,7 +92,7 @@ def _build_filter_complex(
     else:
         # Talking-head / action smart crop with smooth horizontal tracking or manual override
         base = (
-            f"[0:v]scale={OUT_WIDTH}:{OUT_HEIGHT}:force_original_aspect_ratio=increase,"
+            f"[0:v]{pre_crop}scale={OUT_WIDTH}:{OUT_HEIGHT}:force_original_aspect_ratio=increase,"
             f"crop={OUT_WIDTH}:{OUT_HEIGHT}:x='{crop_x_expr}':y=(ih-oh)/2,setsar=1[framed]"
         )
 
@@ -176,6 +183,8 @@ def render_clip_to_vertical_mp4(
     ffmpeg_threads: int = 0,
     has_audio: bool = True,
     sound_effects: list[dict[str, Any]] | None = None,
+    trim_dead_air: bool = True,
+    language_mode: str = "en",
     on_progress: Callable[[float, str], None] | None = None,
     should_cancel: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
@@ -189,6 +198,39 @@ def render_clip_to_vertical_mp4(
     start_sec = max(0.0, float(clip["start_seconds"]))
     end_sec = max(start_sec + 0.5, float(clip["end_seconds"]))
     duration_sec = round(end_sec - start_sec, 2)
+    dead_air_trimmed = 0.0
+    shifted_words = clip.get("transcript_words")
+
+    if has_audio and trim_dead_air and duration_sec >= 3.0:
+        if on_progress:
+            on_progress(1.5, "Trimming leading/trailing dead air...")
+        trim_info = detect_leading_trailing_dead_air(source_path, start_sec, duration_sec)
+        lead_trim = float(trim_info.get("trimmed_leading") or 0.0)
+        trail_trim = float(trim_info.get("trimmed_trailing") or 0.0)
+        if lead_trim > 0.0 or trail_trim > 0.0:
+            start_sec = float(trim_info["trimmed_start"])
+            duration_sec = float(trim_info["trimmed_duration"])
+            dead_air_trimmed = round(lead_trim + trail_trim, 2)
+            if lead_trim > 0.0 and isinstance(shifted_words, list):
+                adjusted: list[dict[str, Any]] = []
+                for w in shifted_words:
+                    if not isinstance(w, dict):
+                        continue
+                    try:
+                        ws = float(w.get("start", 0.0)) - lead_trim
+                        we = float(w.get("end", ws + 0.1)) - lead_trim
+                    except (TypeError, ValueError):
+                        continue
+                    if we <= 0.0 or ws >= duration_sec:
+                        continue
+                    adjusted.append(
+                        {
+                            **w,
+                            "start": round(max(0.0, ws), 3),
+                            "end": round(min(duration_sec, max(0.05, we)), 3),
+                        }
+                    )
+                shifted_words = adjusted
 
     settings.clips_dir.mkdir(parents=True, exist_ok=True)
     settings.thumbnails_dir.mkdir(parents=True, exist_ok=True)
@@ -197,12 +239,13 @@ def render_clip_to_vertical_mp4(
     temp_mp4 = settings.clips_dir / f"{clip_id}.tmp.mp4"
     thumb_jpg = settings.thumbnails_dir / f"{clip_id}.jpg"
 
+    transcript_excerpt = str(clip.get("transcript_excerpt") or "")
     sub_info = write_clip_subtitles(
         output_dir=settings.clips_dir,
         clip_id=clip_id,
-        transcript_excerpt=str(clip.get("transcript_excerpt") or ""),
+        transcript_excerpt=transcript_excerpt,
         duration_seconds=duration_sec,
-        word_timestamps=clip.get("transcript_words"),
+        word_timestamps=shifted_words,
         hook_text=clip.get("hook_text"),
         burn_subtitles=burn_subtitles,
         include_hook=include_hook,
@@ -214,7 +257,17 @@ def render_clip_to_vertical_mp4(
     effective_layout = layout if layout in {"smart_crop", "blur_fit"} else "smart_crop"
     tracking_mode = "blur_fit"
     crop_keyframes_count = 0
+    face_detected_ratio = 0.0
     crop_x_expr = "clip((iw-ow)*0.5000,0,iw-ow)"
+
+    if on_progress:
+        on_progress(2.5, "Checking source frame for unnecessary black borders...")
+    border_info = detect_black_borders(
+        source_path,
+        start_seconds=start_sec,
+        duration_seconds=duration_sec,
+    )
+    border_crop_filter = border_info["crop_filter"] if border_info.get("has_borders") else None
 
     if effective_layout == "smart_crop":
         if crop_x_override is not None:
@@ -222,9 +275,10 @@ def render_clip_to_vertical_mp4(
             crop_x_expr = build_crop_x_expression(manual_crop_x=float(crop_x_override))
         else:
             if on_progress:
-                on_progress(3.0, "Tracking face / main action for smooth 9:16 crop...")
+                on_progress(3.5, "Tracking active speaker face / motion for smooth 9:16 crop...")
             track = detect_crop_keyframes(source_path, start_sec, duration_sec)
             tracking_mode = str(track.get("mode_used") or "center_fallback")
+            face_detected_ratio = float(track.get("face_detected_ratio") or 0.0)
             keyframes = list(track.get("keyframes") or [])
             crop_keyframes_count = len(keyframes)
             crop_x_expr = build_crop_x_expression(keyframes=keyframes)
@@ -249,6 +303,7 @@ def render_clip_to_vertical_mp4(
         dynamic_zoom=dynamic_zoom,
         ass_path=sub_info["ass_path"],
         crop_x_expr=crop_x_expr,
+        border_crop_filter=border_crop_filter,
     )
     if valid_sfx:
         audio_graph = _build_sfx_audio_filter(
@@ -303,7 +358,24 @@ def render_clip_to_vertical_mp4(
     else:
         cmd.extend(["-c:v", "libx264", "-preset", "fast", "-crf", "22"])
 
-    cmd.extend(["-max_muxing_queue_size", "1024", "-movflags", "+faststart", "-r", "30", str(temp_mp4)])
+    # Preserve natural skin tones with explicit BT.709 color tags (no artificial color grading)
+    cmd.extend(
+        [
+            "-colorspace",
+            "bt709",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
+            "-max_muxing_queue_size",
+            "1024",
+            "-movflags",
+            "+faststart",
+            "-r",
+            "30",
+            str(temp_mp4),
+        ]
+    )
 
     if on_progress:
         on_progress(6.0, f"Encoding 1080×1920 MP4 with {encoder} ({effective_layout})...")
@@ -367,6 +439,26 @@ def render_clip_to_vertical_mp4(
         print(f"[ClipAgent ERROR] {clip_id} ffprobe check failed: {exc}", file=sys.stderr, flush=True)
         raise
 
+    quality_report = validate_exported_clip(
+        temp_mp4,
+        meta=verified,
+        expect_audio=expect_audio,
+        tracking_mode=tracking_mode,
+        face_detected_ratio=face_detected_ratio,
+        burn_subtitles=burn_subtitles,
+        cue_count=int(sub_info["cue_count"]),
+        transcript_excerpt=transcript_excerpt,
+        language_mode=language_mode,
+        used_artificial_voice=False,
+        watermark_removed=False,
+    )
+    if quality_report.get("needs_manual_review"):
+        print(
+            f"[ClipAgent REVIEW] {clip_id}: flagged checks={quality_report.get('flagged_checks')} ({quality_report.get('summary')})",
+            file=sys.stderr,
+            flush=True,
+        )
+
     temp_mp4.replace(output_mp4)
     has_thumb = extract_thumbnail(output_mp4, thumb_jpg, duration_sec)
 
@@ -379,6 +471,11 @@ def render_clip_to_vertical_mp4(
         "render_layout": effective_layout,
         "tracking_mode": tracking_mode,
         "crop_keyframes_count": crop_keyframes_count,
+        "face_detected_ratio": face_detected_ratio,
+        "black_bars_trimmed": bool(border_crop_filter),
+        "dead_air_trimmed_seconds": dead_air_trimmed,
+        "trimmed_start_seconds": start_sec,
+        "trimmed_duration_seconds": duration_sec,
         "sfx_count": len(valid_sfx),
         "resolution": f"{OUT_WIDTH}x{OUT_HEIGHT}",
         "video_codec": verified["video_codec"],
@@ -388,6 +485,8 @@ def render_clip_to_vertical_mp4(
         "cue_count": sub_info["cue_count"],
         "subtitle_timing_mode": sub_info["timing_mode"],
         "has_hook": sub_info["has_hook"],
+        "quality_report": quality_report,
+        "needs_manual_review": bool(quality_report.get("needs_manual_review")),
     }
 
 

@@ -224,6 +224,7 @@ class JobManager:
                         ffmpeg_threads=ffmpeg_threads,
                         has_audio=bool(video.get("has_audio")),
                         sound_effects=resolved_sfx,
+                        language_mode=str(app_settings.get("whisper_language") or "en"),
                         on_progress=_on_render,
                         should_cancel=lambda: self._is_cancelled(job_id),
                     )
@@ -231,6 +232,7 @@ class JobManager:
                     update_clip(clip_id, status="failed", render_error=str(exc)[:400])
                     raise
 
+                quality_report = rendered.get("quality_report") or {}
                 update_clip(
                     clip_id,
                     status="ready",
@@ -244,18 +246,29 @@ class JobManager:
                     file_size_bytes=rendered["file_size_bytes"],
                     rendered_at=utc_now_iso(),
                     render_error=None,
+                    quality_report=quality_report,
+                    needs_manual_review=bool(rendered.get("needs_manual_review")),
                 )
                 sfx_note = f", {rendered.get('sfx_count', 0)} SFX" if rendered.get("sfx_count") else ""
+                trim_notes: list[str] = []
+                if rendered.get("black_bars_trimmed"):
+                    trim_notes.append("black bars removed")
+                dead_air_sec = float(rendered.get("dead_air_trimmed_seconds") or 0.0)
+                if dead_air_sec > 0.0:
+                    trim_notes.append(f"{dead_air_sec:.1f}s dead air trimmed")
+                extra_note = f", {', '.join(trim_notes)}" if trim_notes else ""
+                qr_summary = f" — {quality_report['summary']}" if quality_report.get("summary") else ""
                 update_job(
                     job_id,
                     status="completed",
-                    stage="Clip Exported",
+                    stage="Review Required" if rendered.get("needs_manual_review") else "Clip Exported",
                     progress_percent=100,
                     detail_message=(
                         f"Exported {rendered['resolution']} {rendered.get('video_codec', 'h264')}"
                         f"{'/' + str(rendered['audio_codec']) if rendered.get('audio_codec') else ''} MP4 "
                         f"via {rendered['encoder_used']} ({rendered['tracking_mode']}, "
-                        f"subs: {rendered.get('subtitle_timing_mode', 'none')}{sfx_note}, watermark-free, ffprobe verified)."
+                        f"subs: {rendered.get('subtitle_timing_mode', 'none')}{sfx_note}{extra_note}, "
+                        f"watermark-free){qr_summary}."
                     ),
                     completed_at=utc_now_iso(),
                 )

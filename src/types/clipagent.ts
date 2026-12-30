@@ -211,6 +211,23 @@ export interface TranscriptWord {
   end: number;
 }
 
+export interface QualityCheck {
+  key: string;
+  label: string;
+  status: 'pass' | 'warn' | 'fail';
+  detail: string;
+}
+
+export interface QualityReport {
+  checks: QualityCheck[];
+  passed: boolean;
+  needs_manual_review: boolean;
+  flagged_checks: string[];
+  sync_delta_seconds: number | null;
+  border_px_detected: number;
+  summary: string;
+}
+
 export interface ClipItem {
   id: string;
   video_id: string;
@@ -242,6 +259,8 @@ export interface ClipItem {
   file_size_bytes?: number | null;
   rendered_at?: string | null;
   render_error?: string | null;
+  quality_report?: QualityReport | null;
+  needs_manual_review?: boolean;
   sound_effects?: ClipSoundEffect[];
   has_file?: boolean;
   has_thumbnail?: boolean;

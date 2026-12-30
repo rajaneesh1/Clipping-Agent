@@ -211,6 +211,15 @@ export default function App() {
     await Promise.all([loadVideos(search, statusFilter), loadJobs(), loadClips()]);
   };
 
+  const handleClearFinishedVideos = async () => {
+    await api.clearFinishedVideos();
+    setSelectedVideoId((prev) => {
+      const stillActive = videos.find((v) => v.id === prev && (v.status === 'queued' || v.status === 'processing'));
+      return stillActive ? prev : null;
+    });
+    await Promise.all([loadVideos(search, statusFilter), loadJobs(), loadClips()]);
+  };
+
   const handleRunAnalysis = async (videoId: string) => {
     const { job } = await api.triggerAnalysis(videoId);
     setJobs((prev) => [job, ...prev]);
@@ -441,6 +450,8 @@ export default function App() {
                 onStatusFilterChange={setStatusFilter}
                 selectedId={selectedVideoId}
                 onSelect={(video) => setSelectedVideoId(video.id)}
+                onDelete={handleDeleteVideo}
+                onClearFinished={handleClearFinishedVideos}
               />
             </div>
           )}

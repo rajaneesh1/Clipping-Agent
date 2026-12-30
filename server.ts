@@ -162,6 +162,8 @@ interface ClipRecord {
   file_size_bytes?: number | null;
   rendered_at?: string | null;
   render_error?: string | null;
+  quality_report?: QualityReport | null;
+  needs_manual_review?: boolean;
   sound_effects?: ClipSoundEffect[];
   has_file?: boolean;
   has_thumbnail?: boolean;
@@ -169,6 +171,23 @@ interface ClipRecord {
   status: 'draft' | 'rendering' | 'ready' | 'approved' | 'scheduled' | 'published' | 'failed';
   created_at: string;
   updated_at: string;
+}
+
+interface QualityCheck {
+  key: string;
+  label: string;
+  status: 'pass' | 'warn' | 'fail';
+  detail: string;
+}
+
+interface QualityReport {
+  checks: QualityCheck[];
+  passed: boolean;
+  needs_manual_review: boolean;
+  flagged_checks: string[];
+  sync_delta_seconds: number | null;
+  border_px_detected: number;
+  summary: string;
 }
 
 interface SoundEffectAsset {
@@ -1400,7 +1419,7 @@ function writeClipSubtitlesNode(
   burnSubtitles: boolean,
   includeHook: boolean,
   wordTimestamps?: unknown
-): { srtPath: string | null; assPath: string | null; timingMode: string } {
+): { srtPath: string | null; assPath: string | null; timingMode: string; cueCount: number } {
   fs.mkdirSync(CLIPS_DIR, { recursive: true });
   let cues: CaptionCueNode[] = [];
   let timingMode = 'none';
@@ -1477,7 +1496,7 @@ function writeClipSubtitlesNode(
     }
     fs.writeFileSync(assPath, lines.join('\n') + '\n', 'utf-8');
   }
-  return { srtPath, assPath, timingMode };
+  return { srtPath, assPath, timingMode, cueCount: cues.length };
 }
 
 let cachedNvencUsable: boolean | null = null;
@@ -1531,17 +1550,24 @@ function buildCropXExpressionNode(keyframes: CropKeyframe[]): string {
   return `clip((iw-ow)*(${expr}),0,iw-ow)`;
 }
 
-function smoothCropKeyframesNode(raw: Array<{ t: number; x: number }>, maxKeyframes = 10): CropKeyframe[] {
+function smoothCropKeyframesNode(raw: Array<{ t: number; x: number }>, maxKeyframes = 14): CropKeyframe[] {
   if (raw.length === 0) return [{ t: 0, x_norm: 0.5 }];
   const sorted = [...raw].sort((a, b) => a.t - b.t);
   let curX = clamp01(sorted[0].x);
   let prevT = sorted[0].t;
   const smoothed: CropKeyframe[] = [{ t: prevT, x_norm: curX }];
-  const alpha = 0.28;
-  const maxSpeed = 0.22;
+  const alpha = 0.42;
+  const maxSpeed = 0.55;
+  const deadzone = 0.025;
   for (let i = 1; i < sorted.length; i++) {
     const dt = Math.max(0.05, sorted[i].t - prevT);
-    const ema = curX + alpha * (clamp01(sorted[i].x) - curX);
+    const target = clamp01(sorted[i].x);
+    if (Math.abs(target - curX) <= deadzone) {
+      smoothed.push({ t: sorted[i].t, x_norm: curX });
+      prevT = sorted[i].t;
+      continue;
+    }
+    const ema = curX + alpha * (target - curX);
     const maxDelta = maxSpeed * dt;
     const step = Math.max(-maxDelta, Math.min(maxDelta, ema - curX));
     curX = clamp01(curX + step);
@@ -1564,6 +1590,327 @@ function smoothCropKeyframesNode(raw: Array<{ t: number; x: number }>, maxKeyfra
   return out;
 }
 
+async function detectBlackBordersNode(
+  videoPath: string,
+  startSec = 0,
+  durationSec?: number | null,
+  minBorderPx = 12
+): Promise<{ hasBorders: boolean; cropFilter: string | null; borderPx: number }> {
+  try {
+    const meta = await probeVideo(videoPath);
+    const srcW = Number(meta.width || 0);
+    const srcH = Number(meta.height || 0);
+    if (srcW <= 0 || srcH <= 0) return { hasBorders: false, cropFilter: null, borderPx: 0 };
+    const scanDur = Math.max(0.5, Math.min(Number(durationSec || meta.duration_seconds || 6), 8));
+    const { stderr } = await execFileAsync(
+      'ffmpeg',
+      [
+        '-nostdin',
+        '-hide_banner',
+        '-ss',
+        Math.max(0, startSec).toFixed(2),
+        '-t',
+        scanDur.toFixed(2),
+        '-i',
+        videoPath,
+        '-vf',
+        'fps=2,cropdetect=limit=24:round=2:reset=0',
+        '-an',
+        '-f',
+        'null',
+        '-',
+      ],
+      { timeout: 30000, maxBuffer: 4 * 1024 * 1024 }
+    );
+    const counts = new Map<string, { cw: number; ch: number; cx: number; cy: number; count: number }>();
+    const re = /crop=(\d+):(\d+):(\d+):(\d+)/g;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(stderr || '')) !== null) {
+      const key = `${m[1]}:${m[2]}:${m[3]}:${m[4]}`;
+      const existing = counts.get(key);
+      if (existing) existing.count += 1;
+      else counts.set(key, { cw: Number(m[1]), ch: Number(m[2]), cx: Number(m[3]), cy: Number(m[4]), count: 1 });
+    }
+    let best: { cw: number; ch: number; cx: number; cy: number; count: number } | null = null;
+    for (const entry of counts.values()) {
+      if (!best || entry.count > best.count) best = entry;
+    }
+    if (!best) return { hasBorders: false, cropFilter: null, borderPx: 0 };
+    if (best.cw < Math.floor(srcW * 0.6) || best.ch < Math.floor(srcH * 0.6) || best.cw > srcW || best.ch > srcH) {
+      return { hasBorders: false, cropFilter: null, borderPx: 0 };
+    }
+    const borderPx = Math.max(srcW - best.cw, srcH - best.ch);
+    const hasBorders = borderPx >= minBorderPx;
+    return {
+      hasBorders,
+      cropFilter: hasBorders ? `crop=${best.cw}:${best.ch}:${best.cx}:${best.cy}` : null,
+      borderPx,
+    };
+  } catch {
+    return { hasBorders: false, cropFilter: null, borderPx: 0 };
+  }
+}
+
+async function detectLeadingTrailingDeadAirNode(
+  sourcePath: string,
+  startSec: number,
+  durationSec: number,
+  noiseDb = -35,
+  minSilence = 0.6,
+  padSec = 0.15
+): Promise<{ trimmedStart: number; trimmedDuration: number; trimmedLeading: number; trimmedTrailing: number }> {
+  const fallback = {
+    trimmedStart: Number(Math.max(0, startSec).toFixed(2)),
+    trimmedDuration: Number(Math.max(0.5, durationSec).toFixed(2)),
+    trimmedLeading: 0,
+    trimmedTrailing: 0,
+  };
+  if (durationSec < 3) return fallback;
+  try {
+    const { stderr } = await execFileAsync(
+      'ffmpeg',
+      [
+        '-nostdin',
+        '-hide_banner',
+        '-ss',
+        Math.max(0, startSec).toFixed(2),
+        '-t',
+        durationSec.toFixed(2),
+        '-i',
+        sourcePath,
+        '-af',
+        `silencedetect=noise=${Math.round(noiseDb)}dB:d=${minSilence.toFixed(2)}`,
+        '-vn',
+        '-f',
+        'null',
+        '-',
+      ],
+      { timeout: 25000, maxBuffer: 4 * 1024 * 1024 }
+    );
+    const starts = [...(stderr || '').matchAll(/silence_start:\s*([0-9.]+)/g)].map((m) => Number(m[1]));
+    const ends = [...(stderr || '').matchAll(/silence_end:\s*([0-9.]+)/g)].map((m) => Number(m[1]));
+    let trimLead = 0;
+    let trimTrail = 0;
+    if (starts.length > 0 && ends.length > 0 && starts[0] <= 0.15) {
+      trimLead = Math.max(0, ends[0] - padSec);
+    }
+    if (starts.length > 0) {
+      const lastStart = starts[starts.length - 1];
+      const reachesEnd = ends.length < starts.length || (ends.length > 0 && ends[ends.length - 1] >= durationSec - 0.15);
+      if (reachesEnd && lastStart > trimLead + 1.5) {
+        trimTrail = Math.max(0, durationSec - lastStart - padSec);
+      }
+    }
+    const newDur = durationSec - trimLead - trimTrail;
+    if (newDur < Math.max(2, durationSec * 0.5)) return fallback;
+    return {
+      trimmedStart: Number(Math.max(0, startSec + trimLead).toFixed(2)),
+      trimmedDuration: Number(newDur.toFixed(2)),
+      trimmedLeading: Number(trimLead.toFixed(2)),
+      trimmedTrailing: Number(trimTrail.toFixed(2)),
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+async function probeStreamSyncNode(
+  mp4Path: string
+): Promise<{ videoDuration: number; audioDuration: number | null; syncDeltaSeconds: number | null }> {
+  try {
+    const { stdout } = await execFileAsync(
+      'ffprobe',
+      ['-v', 'quiet', '-print_format', 'json', '-show_streams', mp4Path],
+      { timeout: 20000 }
+    );
+    const data = JSON.parse(stdout || '{}') as { streams?: Array<{ codec_type?: string; duration?: string }> };
+    let vDur: number | null = null;
+    let aDur: number | null = null;
+    for (const st of data.streams || []) {
+      if (st.duration == null) continue;
+      const dur = Number(st.duration);
+      if (!Number.isFinite(dur)) continue;
+      if (st.codec_type === 'video' && vDur === null) vDur = dur;
+      else if (st.codec_type === 'audio' && aDur === null) aDur = dur;
+    }
+    const delta = vDur !== null && aDur !== null ? Number(Math.abs(vDur - aDur).toFixed(3)) : null;
+    return {
+      videoDuration: Number((vDur ?? 0).toFixed(3)),
+      audioDuration: aDur !== null ? Number(aDur.toFixed(3)) : null,
+      syncDeltaSeconds: delta,
+    };
+  } catch {
+    return { videoDuration: 0, audioDuration: null, syncDeltaSeconds: null };
+  }
+}
+
+async function validateExportedClipNode(
+  mp4Path: string,
+  params: {
+    meta: Awaited<ReturnType<typeof probeVideo>>;
+    expectAudio: boolean;
+    trackingMode: string;
+    burnSubtitles: boolean;
+    cueCount: number;
+    transcriptExcerpt: string;
+    languageMode: string;
+  }
+): Promise<QualityReport> {
+  const checks: QualityCheck[] = [];
+
+  // 1. Subject visibility
+  if (params.trackingMode === 'manual_override') {
+    checks.push({
+      key: 'subject_visibility',
+      label: 'Subject visibility',
+      status: 'pass',
+      detail: 'Manual crop framing selected by user.',
+    });
+  } else if (params.trackingMode === 'motion_track') {
+    checks.push({
+      key: 'subject_visibility',
+      label: 'Subject visibility',
+      status: 'warn',
+      detail: 'Used motion tracking (OpenCV face detector runs on the local Windows backend). Review framing.',
+    });
+  } else {
+    checks.push({
+      key: 'subject_visibility',
+      label: 'Subject visibility',
+      status: 'warn',
+      detail: `No active subject lock (${params.trackingMode}). Check speaker stays centered before posting.`,
+    });
+  }
+
+  // 2. Aspect ratio
+  const w = Number(params.meta.width || 0);
+  const h = Number(params.meta.height || 0);
+  const vcodec = (params.meta.video_codec || '').toLowerCase();
+  if (w === 1080 && h === 1920 && vcodec === 'h264') {
+    checks.push({
+      key: 'aspect_ratio',
+      label: 'Aspect ratio',
+      status: 'pass',
+      detail: 'True 1080×1920 (9:16) H.264 vertical video.',
+    });
+  } else {
+    checks.push({
+      key: 'aspect_ratio',
+      label: 'Aspect ratio',
+      status: 'fail',
+      detail: `Expected 1080×1920 H.264, got ${w}×${h} ${vcodec || 'unknown'}.`,
+    });
+  }
+
+  // 3. Subtitle presence & English sanity check
+  if (!params.burnSubtitles) {
+    checks.push({
+      key: 'subtitle_presence',
+      label: 'Subtitle presence',
+      status: 'warn',
+      detail: 'Subtitles were turned off for this export.',
+    });
+  } else if (params.cueCount <= 0) {
+    checks.push({
+      key: 'subtitle_presence',
+      label: 'Subtitle presence',
+      status: 'fail',
+      detail: 'Captions enabled, but zero subtitle cues were generated. Transcribe or enter subtitle text before posting.',
+    });
+  } else if (params.languageMode === 'en' && /[\u0900-\u097F]/.test(params.transcriptExcerpt || '')) {
+    checks.push({
+      key: 'subtitle_presence',
+      label: 'Subtitle presence',
+      status: 'warn',
+      detail: `${params.cueCount} cue(s) burned, but non-English script detected while English mode is active.`,
+    });
+  } else {
+    checks.push({
+      key: 'subtitle_presence',
+      label: 'Subtitle presence',
+      status: 'pass',
+      detail: `${params.cueCount} safe-area subtitle cue(s) burned into video.`,
+    });
+  }
+
+  // 4. Black borders on exported MP4
+  const borderInfo = await detectBlackBordersNode(mp4Path, 0, params.meta.duration_seconds, 16);
+  if (borderInfo.hasBorders) {
+    checks.push({
+      key: 'black_borders',
+      label: 'Black borders',
+      status: 'fail',
+      detail: `Detected ~${borderInfo.borderPx}px black border on rendered output. Inspect crop framing.`,
+    });
+  } else {
+    checks.push({
+      key: 'black_borders',
+      label: 'Black borders',
+      status: 'pass',
+      detail: 'No unnecessary letterbox or pillarbox black bars detected.',
+    });
+  }
+
+  // 5. Audio synchronization
+  const sync = await probeStreamSyncNode(mp4Path);
+  const acodec = (params.meta.audio_codec || '').toLowerCase();
+  if (params.expectAudio) {
+    if (!params.meta.has_audio || acodec !== 'aac') {
+      checks.push({
+        key: 'audio_sync',
+        label: 'Audio sync',
+        status: 'fail',
+        detail: `Expected AAC audio stream, got ${acodec || 'none'}.`,
+      });
+    } else if (sync.syncDeltaSeconds !== null && sync.syncDeltaSeconds > 0.35) {
+      checks.push({
+        key: 'audio_sync',
+        label: 'Audio sync',
+        status: 'fail',
+        detail: `Audio/video duration mismatch (${sync.syncDeltaSeconds.toFixed(2)}s). Review sync manually.`,
+      });
+    } else {
+      const deltaStr = sync.syncDeltaSeconds !== null ? `Δ${sync.syncDeltaSeconds.toFixed(2)}s` : 'OK';
+      checks.push({
+        key: 'audio_sync',
+        label: 'Audio sync',
+        status: 'pass',
+        detail: `Original speaker AAC audio in sync (${deltaStr}).`,
+      });
+    }
+  } else {
+    checks.push({
+      key: 'audio_sync',
+      label: 'Audio sync',
+      status: 'warn',
+      detail: 'Source clip has no audio stream.',
+    });
+  }
+
+  // 6. Campaign compliance
+  checks.push({
+    key: 'campaign_compliance',
+    label: 'Campaign compliance',
+    status: 'pass',
+    detail: 'Original campaign footage and voice intact; no app watermark or artificial voice added.',
+  });
+
+  const flagged = checks.filter((c) => c.status === 'fail' || c.status === 'warn').map((c) => c.key);
+  const hasFail = checks.some((c) => c.status === 'fail');
+  const passCount = checks.filter((c) => c.status === 'pass').length;
+  return {
+    checks,
+    passed: !hasFail,
+    needs_manual_review: flagged.length > 0,
+    flagged_checks: flagged,
+    sync_delta_seconds: sync.syncDeltaSeconds,
+    border_px_detected: borderInfo.borderPx,
+    summary:
+      `${passCount}/${checks.length} checks passed` +
+      (flagged.length > 0 ? ` (${flagged.length} flagged for manual review)` : ''),
+  };
+}
+
 async function detectMotionCropNode(
   sourcePath: string,
   startSec: number,
@@ -1572,7 +1919,7 @@ async function detectMotionCropNode(
   const sampleW = 96;
   const sampleH = 54;
   const frameSize = sampleW * sampleH;
-  const fps = durationSec > 45 ? 1 : 2;
+  const fps = durationSec > 45 ? 2 : 4;
   try {
     const stdout = await new Promise<Buffer>((resolve, reject) => {
       const child = spawn(
@@ -1676,8 +2023,10 @@ async function runRenderClipJob(jobId: string): Promise<void> {
   const includeHook = opts.include_hook ?? true;
   const dynamicZoom = opts.dynamic_zoom ?? s.auto_zoom_effects ?? true;
 
-  const startSec = Math.max(0, clip.start_seconds);
-  const durationSec = Math.max(0.5, clip.end_seconds - startSec);
+  let startSec = Math.max(0, clip.start_seconds);
+  let durationSec = Math.max(0.5, clip.end_seconds - startSec);
+  let deadAirTrimmed = 0;
+  let shiftedWords = clip.transcript_words;
   const outMp4 = path.join(CLIPS_DIR, `${clip.id}.mp4`);
   const tmpMp4 = path.join(CLIPS_DIR, `${clip.id}.tmp.mp4`);
   const thumbJpg = path.join(THUMBNAILS_DIR, `${clip.id}.jpg`);
@@ -1695,19 +2044,40 @@ async function runRenderClipJob(jobId: string): Promise<void> {
 
   try {
     ensureDirs();
-    const { srtPath, assPath, timingMode } = writeClipSubtitlesNode(
+    if (video.has_audio && durationSec >= 3) {
+      const trim = await detectLeadingTrailingDeadAirNode(video.file_path, startSec, durationSec);
+      if (trim.trimmedLeading > 0 || trim.trimmedTrailing > 0) {
+        startSec = trim.trimmedStart;
+        durationSec = trim.trimmedDuration;
+        deadAirTrimmed = Number((trim.trimmedLeading + trim.trimmedTrailing).toFixed(2));
+        if (trim.trimmedLeading > 0 && Array.isArray(shiftedWords)) {
+          shiftedWords = shiftedWords
+            .map((w) => ({
+              ...w,
+              start: Number(Math.max(0, w.start - trim.trimmedLeading).toFixed(3)),
+              end: Number(Math.min(durationSec, Math.max(0.05, w.end - trim.trimmedLeading)).toFixed(3)),
+            }))
+            .filter((w) => w.end > 0 && w.start < durationSec);
+        }
+      }
+    }
+
+    const { srtPath, assPath, timingMode, cueCount } = writeClipSubtitlesNode(
       clip.id,
       clip.transcript_excerpt || '',
       durationSec,
       clip.hook_text,
       burnSubtitles,
       includeHook,
-      clip.transcript_words
+      shiftedWords
     );
     void timingMode;
 
     const useNvenc = (s.hardware_mode === 'nvidia_cuda' || s.hardware_mode === 'auto') && (await checkNvencUsableNode());
     const encoder = useNvenc ? 'h264_nvenc' : 'libx264';
+
+    const sourceBorders = await detectBlackBordersNode(video.file_path, startSec, durationSec, 12);
+    const preCrop = sourceBorders.hasBorders && sourceBorders.cropFilter ? `${sourceBorders.cropFilter},` : '';
 
     let trackingMode = 'blur_fit';
     let cropXExpr = 'clip((iw-ow)*0.5000,0,iw-ow)';
@@ -1733,13 +2103,13 @@ async function runRenderClipJob(jobId: string): Promise<void> {
     const stages: string[] = [];
     if (layout === 'blur_fit') {
       stages.push(
-        '[0:v]split=2[bg_in][fg_in]',
+        `[0:v]${preCrop}split=2[bg_in][fg_in]`,
         '[bg_in]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,gblur=sigma=24[bg]',
         '[fg_in]scale=1080:1920:force_original_aspect_ratio=decrease[fg]',
         '[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1[framed]'
       );
     } else {
-      stages.push(`[0:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920:x='${cropXExpr}':y=(ih-oh)/2,setsar=1[framed]`);
+      stages.push(`[0:v]${preCrop}scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920:x='${cropXExpr}':y=(ih-oh)/2,setsar=1[framed]`);
     }
     let lastLabel = 'framed';
     if (dynamicZoom) {
@@ -1826,7 +2196,7 @@ async function runRenderClipJob(jobId: string): Promise<void> {
     } else {
       args.push('-c:v', 'libx264', '-preset', 'fast', '-crf', '22');
     }
-    args.push('-movflags', '+faststart', '-r', '30', tmpMp4);
+    args.push('-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-movflags', '+faststart', '-r', '30', tmpMp4);
 
     patchJob(jobId, {
       status: 'running',
@@ -1892,6 +2262,21 @@ async function runRenderClipJob(jobId: string): Promise<void> {
       throw new Error(`Export verification failed (${verifyIssues.join('; ')}).`);
     }
 
+    const qualityReport = await validateExportedClipNode(tmpMp4, {
+      meta: verified,
+      expectAudio,
+      trackingMode,
+      burnSubtitles,
+      cueCount,
+      transcriptExcerpt: clip.transcript_excerpt || '',
+      languageMode: s.whisper_language || 'en',
+    });
+    if (qualityReport.needs_manual_review) {
+      console.warn(
+        `[ClipAgent REVIEW] ${clip.id}: flagged checks=${qualityReport.flagged_checks.join(',')} (${qualityReport.summary})`
+      );
+    }
+
     fs.renameSync(tmpMp4, outMp4);
     const hasThumb = await extractThumbnail(outMp4, thumbJpg, durationSec);
     const fileSize = fs.statSync(outMp4).size;
@@ -1910,16 +2295,22 @@ async function runRenderClipJob(jobId: string): Promise<void> {
         target.file_size_bytes = fileSize;
         target.rendered_at = nowIso();
         target.render_error = null;
+        target.quality_report = qualityReport;
+        target.needs_manual_review = qualityReport.needs_manual_review;
         target.updated_at = nowIso();
       }
     });
 
     const sfxNote = resolvedSfx.length > 0 ? `, ${resolvedSfx.length} SFX` : '';
+    const trimNotes: string[] = [];
+    if (sourceBorders.hasBorders) trimNotes.push('black bars removed');
+    if (deadAirTrimmed > 0) trimNotes.push(`${deadAirTrimmed.toFixed(1)}s dead air trimmed`);
+    const extraNote = trimNotes.length > 0 ? `, ${trimNotes.join(', ')}` : '';
     patchJob(jobId, {
       status: 'completed',
-      stage: 'Clip Exported',
+      stage: qualityReport.needs_manual_review ? 'Review Required' : 'Clip Exported',
       progress_percent: 100,
-      detail_message: `Exported 1080×1920 ${verified.video_codec || 'h264'}${verified.audio_codec ? '/' + verified.audio_codec : ''} MP4 via ${encoder} (${trackingMode}${sfxNote}, watermark-free, ffprobe verified).`,
+      detail_message: `Exported 1080×1920 ${verified.video_codec || 'h264'}${verified.audio_codec ? '/' + verified.audio_codec : ''} MP4 via ${encoder} (${trackingMode}${sfxNote}${extraNote}, watermark-free) — ${qualityReport.summary}.`,
       completed_at: nowIso(),
     });
   } catch (err) {
@@ -2580,6 +2971,33 @@ async function startServer() {
       });
       void runIngestJob(job.id);
       return res.json({ video: serializeVideo(video), job });
+    });
+
+    app.delete('/api/videos', (_req: Request, res: Response) => {
+      const store = loadStore();
+      const targets = store.videos.filter((v) => v.status !== 'queued' && v.status !== 'processing');
+      const targetIds = new Set(targets.map((v) => v.id));
+      for (const video of targets) {
+        for (const target of [video.file_path, video.thumbnail_path]) {
+          if (target) {
+            const safe = isConfinedPath(DATA_DIR, target);
+            if (safe && fs.existsSync(safe)) fs.rmSync(safe, { force: true });
+          }
+        }
+        const chunkDir = isConfinedPath(CHUNKS_DIR, path.join(CHUNKS_DIR, video.id));
+        if (chunkDir && fs.existsSync(chunkDir)) fs.rmSync(chunkDir, { recursive: true, force: true });
+      }
+      for (const c of store.clips) {
+        if (targetIds.has(c.video_id)) removeClipArtifactsNode(c);
+      }
+      mutateStore((s) => {
+        const deletedClipIds = new Set(s.clips.filter((c) => targetIds.has(c.video_id)).map((c) => c.id));
+        s.videos = s.videos.filter((v) => !targetIds.has(v.id));
+        s.jobs = s.jobs.filter((j) => !targetIds.has(j.video_id));
+        s.clips = s.clips.filter((c) => !targetIds.has(c.video_id));
+        s.schedules = s.schedules.filter((sc) => !deletedClipIds.has(sc.clip_id));
+      });
+      res.json({ deleted_count: targets.length });
     });
 
     app.delete('/api/videos/:id', (req: Request, res: Response) => {

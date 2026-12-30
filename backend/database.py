@@ -109,6 +109,8 @@ CREATE TABLE IF NOT EXISTS clips (
     file_size_bytes INTEGER,
     rendered_at TEXT,
     render_error TEXT,
+    quality_report_json TEXT NOT NULL DEFAULT '{}',
+    needs_manual_review INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL DEFAULT 'draft'
         CHECK(status IN ('draft', 'rendering', 'ready', 'approved', 'scheduled', 'published', 'failed')),
     created_at TEXT NOT NULL,
@@ -243,6 +245,8 @@ def init_db() -> None:
             ("file_size_bytes", "INTEGER"),
             ("rendered_at", "TEXT"),
             ("render_error", "TEXT"),
+            ("quality_report_json", "TEXT NOT NULL DEFAULT '{}'"),
+            ("needs_manual_review", "INTEGER NOT NULL DEFAULT 0"),
         ]
         for col_name, col_def in migrations:
             if col_name not in existing_cols:
@@ -602,6 +606,12 @@ def _row_to_clip(row: sqlite3.Row | None) -> dict[str, Any] | None:
         item["sound_effects"] = raw_sfx if isinstance(raw_sfx, list) else []
     except json.JSONDecodeError:
         item["sound_effects"] = []
+    try:
+        raw_qr = json.loads(item.pop("quality_report_json", "{}") or "{}")
+        item["quality_report"] = raw_qr if isinstance(raw_qr, dict) and raw_qr.get("checks") else None
+    except json.JSONDecodeError:
+        item["quality_report"] = None
+    item["needs_manual_review"] = bool(item.get("needs_manual_review", 0))
     item["has_file"] = bool(item.get("file_path") and Path(item["file_path"]).exists())
     item["has_thumbnail"] = bool(item.get("thumbnail_path") and Path(item["thumbnail_path"]).exists())
     item["has_subtitles"] = bool(item.get("subtitle_path") and Path(item["subtitle_path"]).exists())
@@ -738,6 +748,8 @@ ALLOWED_CLIP_COLUMNS = frozenset(
         "file_size_bytes",
         "rendered_at",
         "render_error",
+        "quality_report_json",
+        "needs_manual_review",
     }
 )
 
@@ -751,6 +763,11 @@ def update_clip(clip_id: str, **fields: Any) -> dict[str, Any] | None:
         fields["transcript_words_json"] = json.dumps(fields.pop("transcript_words"))
     if "sound_effects" in fields:
         fields["sound_effects_json"] = json.dumps(fields.pop("sound_effects"))
+    if "quality_report" in fields:
+        qr = fields.pop("quality_report")
+        fields["quality_report_json"] = json.dumps(qr if isinstance(qr, dict) else {})
+    if "needs_manual_review" in fields:
+        fields["needs_manual_review"] = 1 if fields["needs_manual_review"] else 0
     assignments: list[str] = []
     params: list[Any] = []
     for col, val in fields.items():

@@ -150,6 +150,12 @@ export const api = {
     });
   },
 
+  clearFinishedVideos(): Promise<{ deleted_count: number }> {
+    return requestJson<{ deleted_count: number }>('/api/videos', {
+      method: 'DELETE',
+    });
+  },
+
   listJobs(status?: string): Promise<{ jobs: JobItem[] }> {
     const qs = status ? `?status=${encodeURIComponent(status)}` : '';
     return requestJson<{ jobs: JobItem[] }>(`/api/jobs${qs}`);

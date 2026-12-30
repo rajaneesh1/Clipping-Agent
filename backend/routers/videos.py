@@ -18,10 +18,11 @@ from ..database import (
     delete_video,
     get_all_settings,
     get_video,
+    list_clips,
     list_videos,
 )
 from ..services.job_manager import job_manager
-from ..services.storage_service import ensure_disk_space, remove_video_artifacts
+from ..services.storage_service import ensure_disk_space, remove_clip_artifacts, remove_video_artifacts
 from ..services.ytdlp_service import YtDlpUnavailableError, inspect_youtube_video
 from ..validators import (
     ValidationError,
@@ -304,6 +305,22 @@ def reprocess_video(video_id: str) -> dict:
     return {"video": video, "job": job}
 
 
+@router.delete("")
+def clear_finished_videos() -> dict:
+    """Delete all non-active (ready/failed/cancelled) videos and remove their source, chunk, and clip files."""
+    videos = list_videos()
+    targets = [v for v in videos if v.get("status") not in {"queued", "processing"}]
+    deleted_count = 0
+    for video in targets:
+        vid = str(video["id"])
+        for clip in list_clips(video_id=vid):
+            remove_clip_artifacts(clip)
+        remove_video_artifacts(video)
+        if delete_video(vid):
+            deleted_count += 1
+    return {"deleted_count": deleted_count}
+
+
 @router.delete("/{video_id}")
 def remove_video(video_id: str) -> dict:
     try:
@@ -313,6 +330,8 @@ def remove_video(video_id: str) -> dict:
     video = get_video(video_id)
     if not video:
         raise HTTPException(status_code=404, detail="Video not found.")
+    for clip in list_clips(video_id=video_id):
+        remove_clip_artifacts(clip)
     remove_video_artifacts(video)
     deleted = delete_video(video_id)
     return {"deleted": deleted, "id": video_id}

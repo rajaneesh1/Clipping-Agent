@@ -1,4 +1,5 @@
-import { Film, Search } from 'lucide-react';
+import { useState } from 'react';
+import { AlertCircle, Film, Search, Trash2 } from 'lucide-react';
 import type { VideoItem } from '../types/clipagent';
 import {
   formatBytes,
@@ -17,6 +18,8 @@ interface LibrarySectionProps {
   onStatusFilterChange: (val: string) => void;
   selectedId: string | null;
   onSelect: (video: VideoItem) => void;
+  onDelete: (videoId: string) => Promise<void>;
+  onClearFinished: () => Promise<void>;
 }
 
 const STATUS_TABS = [
@@ -35,7 +38,41 @@ export function LibrarySection({
   onStatusFilterChange,
   selectedId,
   onSelect,
+  onDelete,
+  onClearFinished,
 }: LibrarySectionProps) {
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [confirmClearAll, setConfirmClearAll] = useState(false);
+  const [clearingAll, setClearingAll] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const finishedCount = videos.filter((v) => v.status !== 'queued' && v.status !== 'processing').length;
+
+  const handleDeleteOne = async (videoId: string) => {
+    setBusyId(videoId);
+    setError(null);
+    try {
+      await onDelete(videoId);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not delete video.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleClearAll = async () => {
+    setClearingAll(true);
+    setError(null);
+    try {
+      await onClearFinished();
+      setConfirmClearAll(false);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not clear completed videos.');
+    } finally {
+      setClearingAll(false);
+    }
+  };
+
   return (
     <section aria-label="Video library" className="space-y-4">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
@@ -79,8 +116,49 @@ export function LibrarySection({
               </button>
             ))}
           </div>
+          {finishedCount > 0 && (
+            confirmClearAll ? (
+              <div className="inline-flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={clearingAll}
+                  onClick={() => void handleClearAll()}
+                  className="rounded-lg bg-red-600 hover:bg-red-700 px-2.5 py-1.5 text-xs font-medium text-white disabled:opacity-50 whitespace-nowrap shrink-0"
+                >
+                  {clearingAll ? 'Deleting...' : `Confirm delete (${finishedCount})`}
+                </button>
+                <button
+                  type="button"
+                  disabled={clearingAll}
+                  onClick={() => setConfirmClearAll(false)}
+                  className="rounded-lg border border-slate-200 dark:border-[#232732] px-2 py-1.5 text-xs text-slate-600 dark:text-slate-300"
+                >
+                  Cancel
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setConfirmClearAll(true)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-red-200 dark:border-red-500/30 bg-white dark:bg-[#161920] px-3 py-1.5 text-xs font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-500/10 whitespace-nowrap shrink-0"
+              >
+                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                Clear Completed ({finishedCount})
+              </button>
+            )
+          )}
         </div>
       </div>
+
+      {error && (
+        <div
+          role="alert"
+          className="flex items-start gap-2 rounded-lg border border-red-300 dark:border-red-500/30 bg-red-50 dark:bg-red-500/10 px-4 py-3 text-xs text-red-800 dark:text-red-200"
+        >
+          <AlertCircle className="h-4 w-4 mt-0.5 shrink-0" aria-hidden="true" />
+          <span>{error}</span>
+        </div>
+      )}
 
       {loading ? (
         <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-4">
@@ -113,12 +191,20 @@ export function LibrarySection({
         <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-4">
           {videos.map((video) => {
             const isSelected = selectedId === video.id;
+            const isActive = video.status === 'queued' || video.status === 'processing';
             return (
-              <button
+              <div
                 key={video.id}
-                type="button"
+                role="button"
+                tabIndex={0}
                 onClick={() => onSelect(video)}
-                className={`text-left rounded-xl border bg-white dark:bg-[#161920] overflow-hidden transition-colors flex flex-col ${
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    onSelect(video);
+                  }
+                }}
+                className={`cursor-pointer text-left rounded-xl border bg-white dark:bg-[#161920] overflow-hidden transition-colors flex flex-col ${
                   isSelected
                     ? 'border-blue-600 dark:border-blue-500'
                     : 'border-slate-200 dark:border-[#232732] hover:border-slate-300 dark:hover:border-[#343B4D]'
@@ -178,14 +264,30 @@ export function LibrarySection({
                     >
                       {statusLabel(video.status)}
                     </span>
-                    <span className="font-mono tabular-nums text-slate-400 dark:text-slate-500">
-                      {video.chunk_count > 0
-                        ? `${video.chunk_count} chunk${video.chunk_count === 1 ? '' : 's'}`
-                        : formatRelativeDate(video.created_at)}
-                    </span>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span className="font-mono tabular-nums text-slate-400 dark:text-slate-500">
+                        {video.chunk_count > 0
+                          ? `${video.chunk_count} chunk${video.chunk_count === 1 ? '' : 's'}`
+                          : formatRelativeDate(video.created_at)}
+                      </span>
+                      {!isActive && (
+                        <button
+                          type="button"
+                          disabled={busyId === video.id}
+                          aria-label={`Delete video ${video.title}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleDeleteOne(video.id);
+                          }}
+                          className="p-1 rounded text-slate-400 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-500/10 disabled:opacity-50"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                      )}
+                    </div>
                   </div>
                 </div>
-              </button>
+              </div>
             );
           })}
         </div>

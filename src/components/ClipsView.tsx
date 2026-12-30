@@ -1168,6 +1168,56 @@ export function ClipsView({
                 </div>
               </div>
 
+              {/* Pre-export 6-check quality report */}
+              {selectedClip.quality_report && (
+                <div
+                  className={`rounded-lg border p-3.5 space-y-2.5 ${
+                    selectedClip.needs_manual_review
+                      ? 'border-amber-300 dark:border-amber-500/40 bg-amber-50/70 dark:bg-amber-500/10'
+                      : 'border-emerald-300 dark:border-emerald-500/30 bg-emerald-50/50 dark:bg-emerald-500/10'
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="font-semibold text-slate-900 dark:text-slate-100">
+                      Quality Checks {selectedClip.needs_manual_review ? '· Manual Review Flagged' : '· All Clear'}
+                    </span>
+                    <span className="font-mono tabular-nums text-[11px] text-slate-600 dark:text-slate-300">
+                      {selectedClip.quality_report.summary}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                    {selectedClip.quality_report.checks.map((chk) => (
+                      <div
+                        key={chk.key}
+                        title={chk.detail}
+                        className="flex items-start gap-2 rounded-md bg-white/80 dark:bg-[#0F1115]/80 border border-slate-200/80 dark:border-[#232732] px-2.5 py-1.5 text-[11px]"
+                      >
+                        {chk.status === 'pass' ? (
+                          <CheckCircle2 className="h-3.5 w-3.5 mt-0.5 text-emerald-600 dark:text-emerald-400 shrink-0" aria-hidden="true" />
+                        ) : (
+                          <AlertCircle
+                            className={`h-3.5 w-3.5 mt-0.5 shrink-0 ${
+                              chk.status === 'fail'
+                                ? 'text-red-600 dark:text-red-400'
+                                : 'text-amber-600 dark:text-amber-400'
+                            }`}
+                            aria-hidden="true"
+                          />
+                        )}
+                        <div className="min-w-0">
+                          <div className="font-medium text-slate-900 dark:text-slate-100">
+                            {chk.label}
+                          </div>
+                          <div className="text-slate-500 dark:text-slate-400 leading-snug">
+                            {chk.detail}
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               {/* Metadata form */}
               <form onSubmit={handleSaveMetadata} className="space-y-4">
                 <label className="block space-y-1.5">
@@ -1449,8 +1499,14 @@ export function ClipsView({
                       Rendering {Math.round(renderJob?.progress_percent ?? 5)}%
                     </span>
                   ) : clip.has_file ? (
-                    <span className="text-emerald-600 dark:text-emerald-400 font-medium font-mono tabular-nums truncate">
-                      9:16 Ready · {formatDuration(clip.duration_seconds)}
+                    <span
+                      className={`font-medium font-mono tabular-nums truncate ${
+                        clip.needs_manual_review
+                          ? 'text-amber-600 dark:text-amber-400'
+                          : 'text-emerald-600 dark:text-emerald-400'
+                      }`}
+                    >
+                      {clip.needs_manual_review ? 'Review' : '9:16 Ready'} · {formatDuration(clip.duration_seconds)}
                       {clip.file_size_bytes ? ` · ${formatBytes(clip.file_size_bytes)}` : ''}
                     </span>
                   ) : (
