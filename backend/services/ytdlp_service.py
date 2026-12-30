@@ -49,6 +49,12 @@ def _friendly_error(stderr: str) -> str:
         return "This YouTube video is unavailable or has been removed."
     if "members-only" in lower or "join this channel" in lower:
         return "This video is members-only and cannot be retrieved without authorization."
+    if "403" in lower or "forbidden" in lower:
+        return (
+            "YouTube blocked this download request (HTTP 403 Forbidden). "
+            "Update yt-dlp inside .venv ('.\\.venv\\Scripts\\pip install -U yt-dlp') and retry, "
+            "or upload the local MP4 directly."
+        )
     if "429" in lower or "too many requests" in lower:
         return "YouTube temporarily rate-limited requests (HTTP 429). Wait a few minutes and retry."
     if "unable to resolve" in lower or "network" in lower or "timed out" in lower:
@@ -122,82 +128,122 @@ def download_youtube_video(
     settings.downloads_dir.mkdir(parents=True, exist_ok=True)
     output_template = str(settings.downloads_dir / f"{video_id_record}.%(ext)s")
 
-    cmd = [
-        *prefix,
-        "--no-playlist",
-        "--newline",
-        "--no-warnings",
-        "--ignore-config",
-        "--force-ipv4",
-        "--socket-timeout",
-        "30",
-        "--concurrent-fragments",
-        "8",
-        "--http-chunk-size",
-        "10M",
-        "--format",
-        "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080][ext=mp4]/best[height<=1080]/best",
-        "--merge-output-format",
-        "mp4",
-        "--retries",
-        "3",
-        "--fragment-retries",
-        "5",
-        "--output",
-        output_template,
-        canonical_url,
+    # Try default client first; if YouTube returns HTTP 403 Forbidden (common with SABR/signature checks),
+    # retry automatically with alternate public YouTube player clients and without chunk-range forcing.
+    attempts: list[tuple[str, list[str]]] = [
+        (
+            "default",
+            [
+                "--concurrent-fragments",
+                "8",
+                "--http-chunk-size",
+                "10M",
+            ],
+        ),
+        (
+            "android_vr/tv fallback",
+            [
+                "--extractor-args",
+                "youtube:player_client=android_vr,tv,web_safari",
+                "--concurrent-fragments",
+                "4",
+            ],
+        ),
+        (
+            "mweb/ios fallback",
+            [
+                "--extractor-args",
+                "youtube:player_client=mweb,ios,web",
+                "--concurrent-fragments",
+                "1",
+            ],
+        ),
     ]
 
-    proc = subprocess.Popen(
-        cmd,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        bufsize=1,
-        shell=False,
-    )
+    last_error = ""
+    for attempt_idx, (label, extra_flags) in enumerate(attempts):
+        if attempt_idx > 0 and on_progress:
+            on_progress(0.0, f"YouTube returned 403 — retrying with {label}...")
 
-    recent_lines: list[str] = []
-    last_pct = 0.0
-    try:
-        assert proc.stdout is not None
-        for line in proc.stdout:
-            if should_cancel and should_cancel():
-                proc.terminate()
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                raise InterruptedError("Download cancelled by user.")
+        cmd = [
+            *prefix,
+            "--no-playlist",
+            "--newline",
+            "--no-warnings",
+            "--ignore-config",
+            "--force-ipv4",
+            "--socket-timeout",
+            "30",
+            *extra_flags,
+            "--format",
+            "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080][ext=mp4]/best[height<=1080]/best",
+            "--merge-output-format",
+            "mp4",
+            "--retries",
+            "3",
+            "--fragment-retries",
+            "5",
+            "--output",
+            output_template,
+            canonical_url,
+        ]
 
-            clean = line.strip()
-            if clean:
-                recent_lines.append(clean)
-                if len(recent_lines) > 12:
-                    recent_lines.pop(0)
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+            shell=False,
+        )
 
-            match = PROGRESS_RE.search(clean)
-            if match:
-                last_pct = max(0.0, min(100.0, float(match.group(1))))
-                if on_progress:
+        recent_lines: list[str] = []
+        last_pct = 0.0
+        try:
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                if should_cancel and should_cancel():
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                    raise InterruptedError("Download cancelled by user.")
+
+                clean = line.strip()
+                if clean:
+                    recent_lines.append(clean)
+                    if len(recent_lines) > 12:
+                        recent_lines.pop(0)
+
+                match = PROGRESS_RE.search(clean)
+                if match:
+                    last_pct = max(0.0, min(100.0, float(match.group(1))))
+                    if on_progress:
+                        on_progress(last_pct, clean[:120])
+                elif clean and on_progress and (
+                    clean.startswith("[Merger]")
+                    or clean.startswith("[download] Destination:")
+                    or clean.startswith("[youtube]")
+                ):
                     on_progress(last_pct, clean[:120])
-            elif clean and on_progress and (
-                clean.startswith("[Merger]")
-                or clean.startswith("[download] Destination:")
-                or clean.startswith("[youtube]")
-            ):
-                on_progress(last_pct, clean[:120])
 
-        proc.wait()
-    finally:
-        if proc.stdout:
-            proc.stdout.close()
+            proc.wait()
+        finally:
+            if proc.stdout:
+                proc.stdout.close()
 
-    if proc.returncode != 0:
-        raise RuntimeError(_friendly_error("\n".join(recent_lines)))
+        if proc.returncode == 0:
+            break
+
+        last_error = "\n".join(recent_lines)
+        lower_err = last_error.lower()
+        is_403 = "403" in lower_err or "forbidden" in lower_err
+        if not is_403 or attempt_idx == len(attempts) - 1:
+            raise RuntimeError(_friendly_error(last_error))
 
     matches = sorted(settings.downloads_dir.glob(f"{video_id_record}.*"))
     media_files = [m for m in matches if m.suffix.lower() in settings.allowed_video_extensions]
